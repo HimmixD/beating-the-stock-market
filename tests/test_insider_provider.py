@@ -28,6 +28,17 @@ def test_form4_parser_normalizes_purchase():
     assert rows[0]["value"] == 20_000
 
 
+def test_form4_parser_falls_back_for_malformed_markup():
+    malformed = FORM4.replace(
+        "</reportingOwner>", "</reportingOwner-broken>"
+    )
+    rows = InsiderProvider._parse_form4(
+        malformed, "AAPL", "4", "2024-01-05", "0001-24-000001"
+    )
+    assert rows[0]["transaction_code"] == "P"
+    assert rows[0]["value"] == 20_000
+
+
 def test_trades_are_point_in_time_filtered_and_signal_is_explainable(tmp_path):
     store = SQLiteStore(str(tmp_path / "insiders.db"))
     store.save_insider_trades([(
@@ -41,6 +52,7 @@ def test_trades_are_point_in_time_filtered_and_signal_is_explainable(tmp_path):
     signal = provider.score_trade_signal(rows)
     assert signal["signal"] == "buy"
     assert signal["buy_value"] == 20_000
+    assert provider.get_trades("AAPL", as_of_date="2024-01-05", refresh=False) == rows
 
 
 def test_daily_score_and_strategy():

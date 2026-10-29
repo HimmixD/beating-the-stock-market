@@ -30,6 +30,25 @@ def _number(value: Optional[str]) -> Optional[float]:
         return None
 
 
+def _tag_value(text: str, tag: str) -> Optional[str]:
+    match = re.search(
+        rf"<(?:[\w.-]+:)?{re.escape(tag)}\b[^>]*>\s*([^<]+?)\s*</",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else None
+
+
+def _tag_block_value(text: str, container: str, tag: str) -> Optional[str]:
+    match = re.search(
+        rf"<(?:[\w.-]+:)?{re.escape(container)}\b[^>]*>(.*?)</"
+        rf"(?:[\w.-]+:)?{re.escape(container)}\s*>",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return _tag_value(match.group(1), tag) if match else None
+
+
 class InsiderProvider:
     """Fetches Form 3/4/5 transactions and ownership filings from EDGAR."""
 
@@ -59,7 +78,15 @@ class InsiderProvider:
 
     @staticmethod
     def _parse_form4(xml: str, ticker: str, form: str, filed: str, accession: str) -> list:
-        root = ET.fromstring(xml)
+        try:
+            root = ET.fromstring(xml)
+        except ET.ParseError:
+            return InsiderProvider._parse_form4_tolerant(xml, ticker, form, filed, accession)
+        return InsiderProvider._parse_form4_tree(root, ticker, form, filed, accession)
+
+    @staticmethod
+    def _parse_form4_tree(root: ET.Element, ticker: str, form: str, filed: str,
+                          accession: str) -> list:
         owner = root.find(".//reportingOwner")
         name = _text(owner, "reportingOwnerId/rptOwnerName") or "Unknown"
         person_cik = _text(owner, "reportingOwnerId/rptOwnerCik")
@@ -91,6 +118,53 @@ class InsiderProvider:
             })
         return records
 
+    @staticmethod
+    def _parse_form4_tolerant(text: str, ticker: str, form: str, filed: str,
+                              accession: str) -> list:
+        """Fallback for SEC legacy filings with malformed XML markup."""
+        owner_block = re.search(
+            r"<(?:[\w.-]+:)?reportingOwner\b[^>]*>(.*?)</"
+            r"(?:[\w.-]+:)?reportingOwner\s*>",
+            text, flags=re.IGNORECASE | re.DOTALL,
+        )
+        owner_text = owner_block.group(1) if owner_block else text
+        name = _tag_block_value(owner_text, "reportingOwnerId", "rptOwnerName") or "Unknown"
+        person_cik = _tag_block_value(owner_text, "reportingOwnerId", "rptOwnerCik")
+        role_values = [
+            label for label, tag in (
+                ("director", "isDirector"), ("officer", "isOfficer"),
+                ("ten_percent_owner", "isTenPercentOwner"),
+            ) if _tag_value(owner_text, tag) == "1"
+        ]
+        role = ", ".join(role_values) or None
+        transactions = re.findall(
+            r"<(?:[\w.-]+:)?nonDerivativeTransaction\b[^>]*>(.*?)(?="
+            r"<(?:[\w.-]+:)?nonDerivativeTransaction\b|</"
+            r"(?:[\w.-]+:)?nonDerivativeTable\b|$)",
+            text, flags=re.IGNORECASE | re.DOTALL,
+        )
+        records = []
+        for transaction in transactions:
+            shares = _number(_tag_block_value(transaction, "transactionShares", "value"))
+            price = _number(_tag_block_value(transaction, "transactionPricePerShare", "value"))
+            records.append({
+                "ticker": ticker, "person_name": name, "person_cik": person_cik,
+                "role": role, "transaction_date": _tag_block_value(
+                    transaction, "transactionDate", "value"
+                ), "filed": filed, "available_date": filed,
+                "shares": shares, "price": price,
+                "value": shares * price if shares is not None and price is not None else None,
+                "shares_after": _tag_block_value(
+                    transaction, "sharesOwnedFollowingTransaction", "value"
+                ),
+                "transaction_code": _tag_block_value(
+                    transaction, "transactionCoding", "transactionCode"
+                ),
+                "form": form, "accession": accession, "source": "sec_edgar",
+                "influence_score": InsiderProvider._default_influence(role),
+            })
+        return records
+
     def fetch_and_cache(self, ticker: str, forms: set[str] | None = None) -> int:
         ticker = ticker.upper().strip()
         forms = forms or (_FORM4_FORMS | _OWNERSHIP_FORMS)
@@ -98,16 +172,20 @@ class InsiderProvider:
         submissions = self._client().fetch_submissions(cik)
         recent = submissions.get("filings", {}).get("recent", {})
         records = []
+        documents = recent.get("primaryDocument", [])
         for index, form in enumerate(recent.get("form", [])):
             if form not in forms:
                 continue
             accession = recent["accessionNumber"][index]
             filed = recent["filingDate"][index]
-            document = recent.get("primaryDocument", [None])[index]
+            document = documents[index] if index < len(documents) else None
             if not document or form not in _FORM4_FORMS:
                 continue
             xml = self._client().fetch_filing(cik, accession, document)
-            records.extend(self._parse_form4(xml, ticker, form, filed, accession))
+            try:
+                records.extend(self._parse_form4(xml, ticker, form, filed, accession))
+            except (ET.ParseError, ValueError) as error:
+                print(f"SEC Form {form} {accession} konnte nicht gelesen werden: {error}")
         tuples = [
             (r["ticker"], r["person_name"], r["person_cik"], r["role"], None, None,
              r["influence_score"],
@@ -120,7 +198,7 @@ class InsiderProvider:
             self.cache.save_insider_trades(tuples)
         return len(tuples)
 
-    def get_trades(
+    def get_insider_trades(
         self, ticker: str, as_of_date: Optional[str] = None,
         start_date: Optional[str] = None, end_date: Optional[str] = None,
         refresh: bool = True,
@@ -129,6 +207,16 @@ class InsiderProvider:
         if refresh:
             self.fetch_and_cache(ticker)
         return self.cache.get_insider_trades(ticker, as_of_date, start_date, end_date)
+
+    def get_trades(
+        self, ticker: str, as_of_date: Optional[str] = None,
+        start_date: Optional[str] = None, end_date: Optional[str] = None,
+        refresh: bool = True,
+    ) -> list:
+        """Backward-compatible alias for get_insider_trades."""
+        return self.get_insider_trades(
+            ticker, as_of_date, start_date, end_date, refresh
+        )
 
     def set_person_profile(
         self, person_name: str, origin: Optional[str] = None,

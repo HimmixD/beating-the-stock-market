@@ -46,7 +46,7 @@ class PitRouter:
     ) -> list:
         if not self._is_us_ticker(ticker):
             raise ValueError("SEC-Insiderdaten sind nur für US-Ticker verfügbar.")
-        return self.insider_provider.get_trades(
+        return self.insider_provider.get_insider_trades(
             ticker, as_of_date, start_date, end_date, refresh
         )
 
