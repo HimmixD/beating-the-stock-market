@@ -55,3 +55,15 @@ The dashboard currently provides daily historical backtests, equity and risk
 metrics, current position state, and an explainable signal table. New strategies
 should be registered in `strategy_layer/ui/backtest_service.py`; this keeps the
 UI independent from strategy implementation details.
+
+## SEC insider data
+
+`PitRouter.get_insider_trades()` loads SEC EDGAR Form 3/4/5 filings and keeps
+the filing date as `available_date`, so `as_of_date` queries cannot see future
+filings. `get_insider_signal()` aggregates coded purchases (`P`/`A`) from
+profiles with an explicitly assigned `influence_score`. SEC does not provide a
+reliable politician/influencer classification or personal origin; those fields
+must be supplied by a reviewed profile integration via
+`InsiderProvider.set_person_profile()`. 13D/G and 13F are ownership/context
+filings, not direct transaction prices, and are therefore not presented as
+Form-4 trade values.

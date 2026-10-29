@@ -11,6 +11,7 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
+from pit_layer.router import PitRouter
 from strategy_layer.ui.backtest_service import BacktestService, STRATEGIES
 
 
@@ -73,7 +74,12 @@ def main() -> None:
         costs = st.number_input("Transaction costs (bps)", min_value=0.0, value=5.0, step=0.5)
         window = st.number_input("Band lookback", min_value=2, value=20, step=1)
         deviations = st.number_input("Band deviations", min_value=0.1, value=2.0, step=0.1)
+        insider_min_score = st.number_input(
+            "Insider influence threshold", min_value=0.0, max_value=1.0,
+            value=0.7, step=0.1, disabled=strategy_key != "insider",
+        )
         run = st.button("RUN BACKTEST", type="primary", use_container_width=True)
+        show_insiders = st.checkbox("SEC insider trades anzeigen", value=False)
 
     selected = next(item for item in STRATEGIES if item.key == strategy_key)
     st.info(selected.description)
@@ -88,6 +94,8 @@ def main() -> None:
     params = {"window": int(window), "num_std": float(deviations)} if strategy_key == "noise_band" else {}
     if strategy_key == "stat_arb":
         params = {"other_ticker": pair_ticker, "lookback": 60, "entry_z": 2.0}
+    if strategy_key == "insider":
+        params = {"min_score": float(insider_min_score)}
     try:
         result = run_backtest(
             ticker, strategy_key, start.isoformat(), end.isoformat(), capital, costs,
@@ -131,6 +139,24 @@ def main() -> None:
         height=420,
     )
     st.caption("Signals are shifted by one daily bar in the engine to prevent same-bar look-ahead.")
+
+    if show_insiders:
+        st.subheader("SEC INSIDER / BENEFICIAL OWNERSHIP")
+        try:
+            router = PitRouter()
+            insider_rows = router.get_insider_trades(
+                ticker, as_of_date=end.isoformat(), start_date=start.isoformat(),
+                end_date=end.isoformat(),
+            )
+            signal = router.insider_provider.score_trade_signal(insider_rows)
+            st.metric("INSIDER SIGNAL", signal["signal"].upper())
+            st.write(signal["reason"])
+            if insider_rows:
+                st.dataframe(pd.DataFrame(insider_rows), use_container_width=True)
+            else:
+                st.info("Keine Form-3/4/5-Käufe im gewählten Zeitraum.")
+        except (ConnectionError, ValueError) as exc:
+            st.error(f"SEC-Daten konnten nicht geladen werden: {exc}")
 
 
 if __name__ == "__main__":

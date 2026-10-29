@@ -28,3 +28,15 @@ class NoiseBandStrategy:
         return pd.Series(np.where(data["Close"] > mean + band, 1.0,
                                   np.where(data["Close"] < mean - band, -1.0, 0.0)),
                          index=data.index)
+
+
+class InsiderTradeStrategy:
+    """Uses a precomputed, PIT-safe insider score as a long-only signal."""
+
+    def __init__(self, min_score: float = 0.7):
+        self.min_score = float(min_score)
+
+    def generate_signals(self, data: pd.DataFrame) -> pd.Series:
+        if "insider_score" not in data:
+            raise ValueError("InsiderTradeStrategy benötigt die Spalte insider_score.")
+        return (data["insider_score"] >= self.min_score).astype(float)

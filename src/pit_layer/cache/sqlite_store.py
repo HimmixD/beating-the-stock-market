@@ -37,6 +37,30 @@ class SQLiteStore:
                     PRIMARY KEY (provider, series, observation_date, available_date)
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS insider_trades (
+                    ticker TEXT NOT NULL,
+                    person_name TEXT NOT NULL,
+                    person_cik TEXT,
+                    role TEXT,
+                    origin TEXT,
+                    influence_category TEXT,
+                    influence_score REAL NOT NULL DEFAULT 0.0,
+                    transaction_date TEXT NOT NULL,
+                    filed TEXT NOT NULL,
+                    available_date TEXT NOT NULL,
+                    shares REAL,
+                    price REAL,
+                    value REAL,
+                    shares_after REAL,
+                    transaction_code TEXT,
+                    form TEXT NOT NULL,
+                    accession TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY (ticker, person_name, transaction_date, transaction_code,
+                                 form, accession, source)
+                )
+            """)
             conn.commit()
 
     @staticmethod
@@ -198,3 +222,46 @@ class SQLiteStore:
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+    def save_insider_trades(self, records: list) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany("""
+                INSERT OR REPLACE INTO insider_trades
+                (ticker, person_name, person_cik, role, origin, influence_category,
+                 influence_score, transaction_date, filed, available_date, shares,
+                 price, value, shares_after, transaction_code, form, accession, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, records)
+            conn.commit()
+
+    def get_insider_trades(
+        self, ticker: str, as_of_date: Optional[str] = None,
+        start_date: Optional[str] = None, end_date: Optional[str] = None,
+    ) -> list:
+        query = "SELECT * FROM insider_trades WHERE ticker = ?"
+        params = [ticker.upper()]
+        if as_of_date:
+            query += " AND available_date <= ?"
+            params.append(as_of_date[:10] + "T23:59:59" if len(as_of_date) == 10 else as_of_date)
+        if start_date:
+            query += " AND transaction_date >= ?"
+            params.append(start_date[:10])
+        if end_date:
+            query += " AND transaction_date <= ?"
+            params.append(end_date[:10])
+        query += " ORDER BY transaction_date DESC, filed DESC"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+    def update_person_profile(
+        self, person_name: str, origin: Optional[str],
+        influence_category: Optional[str], influence_score: float,
+    ) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                UPDATE insider_trades
+                SET origin = ?, influence_category = ?, influence_score = ?
+                WHERE person_name = ?
+            """, (origin, influence_category, influence_score, person_name))
+            conn.commit()

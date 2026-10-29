@@ -8,11 +8,13 @@ from typing import Callable
 import pandas as pd
 
 from pit_layer.clients.price_client import PriceClient
+from pit_layer.router import PitRouter
 from strategy_layer.backtesting.engine import BacktestEngine, BacktestResult
 from strategy_layer.strategies.templates import (
     NoiseBandStrategy,
     OvernightEffectStrategy,
     StatArbStrategy,
+    InsiderTradeStrategy,
 )
 
 
@@ -43,6 +45,12 @@ STRATEGIES = (
         "Pair mean-reversion using a rolling spread z-score.",
         StatArbStrategy,
     ),
+    StrategyDefinition(
+        "insider",
+        "SEC Insider Trades",
+        "Long signal from point-in-time SEC Form 3/4/5 purchases.",
+        InsiderTradeStrategy,
+    ),
 )
 
 
@@ -58,6 +66,7 @@ class BacktestRun:
 class BacktestService:
     def __init__(self, price_client: PriceClient | None = None):
         self.price_client = price_client or PriceClient()
+        self.pit_router = PitRouter()
 
     def run(
         self,
@@ -80,7 +89,16 @@ class BacktestService:
         prices = prices.copy()
         prices.index = pd.to_datetime(prices.index).tz_localize(None)
         params = dict(strategy_params or {})
-        if strategy_key == "stat_arb":
+        if strategy_key == "insider":
+            trades = self.pit_router.get_insider_trades(
+                ticker.upper(), as_of_date=end_date, start_date=start_date,
+                end_date=end_date,
+            )
+            prices["insider_score"] = self.pit_router.insider_provider.build_daily_score(
+                trades, prices.index
+            )
+            strategy = definition.factory(min_score=float(params.get("min_score", 0.7)))
+        elif strategy_key == "stat_arb":
             other_ticker = str(params.pop("other_ticker", "")).upper()
             if not other_ticker:
                 raise ValueError("Statistical Arbitrage benötigt einen zweiten Ticker.")
@@ -132,6 +150,12 @@ class BacktestService:
             breakdown["signal_reason"] = result.positions.map(
                 lambda value: "LONG spread leg" if value > 0
                 else "SHORT spread leg" if value < 0 else "FLAT / z-score inside band"
+            )
+        elif strategy_key == "insider":
+            breakdown["insider_score"] = prices["insider_score"]
+            breakdown["signal_reason"] = result.positions.map(
+                lambda value: "LONG: qualifizierender SEC-Insiderkauf"
+                if value > 0 else "FLAT: kein qualifizierender SEC-Insiderkauf"
             )
         else:
             breakdown["signal_reason"] = result.positions.map(

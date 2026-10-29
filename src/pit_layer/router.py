@@ -3,16 +3,19 @@ from pit_layer.cache.sqlite_store import SQLiteStore
 from pit_layer.providers.sec_provider import SecProvider
 from pit_layer.providers.global_provider import GlobalProvider
 from pit_layer.providers.actions_provider import ActionsProvider
+from pit_layer.providers.insider_provider import InsiderProvider
 
 class PitRouter:
     def __init__(self, cache: Optional[SQLiteStore] = None,
                  sec_provider: Optional[SecProvider] = None,
                  global_provider: Optional[GlobalProvider] = None,
-                 actions_provider: Optional[ActionsProvider] = None):
+                 actions_provider: Optional[ActionsProvider] = None,
+                 insider_provider: Optional[InsiderProvider] = None):
         self.cache = cache or SQLiteStore()
         self.sec_provider = sec_provider or SecProvider(self.cache)
         self.global_provider = global_provider or GlobalProvider(self.cache)
         self.actions_provider = actions_provider or ActionsProvider(self.cache)
+        self.insider_provider = insider_provider or InsiderProvider(self.cache)
 
     def _is_us_ticker(self, ticker: str) -> bool:
         # Enhanced routing: check known international exchange suffixes first
@@ -35,3 +38,18 @@ class PitRouter:
     def get_splits(self, ticker: str, as_of_date: Optional[str] = None) -> list:
         """Gibt eine Liste aller historischen Splits eines Tickers zurück."""
         return self.actions_provider.get_splits(ticker, as_of_date)
+
+    def get_insider_trades(
+        self, ticker: str, as_of_date: Optional[str] = None,
+        start_date: Optional[str] = None, end_date: Optional[str] = None,
+        refresh: bool = True,
+    ) -> list:
+        if not self._is_us_ticker(ticker):
+            raise ValueError("SEC-Insiderdaten sind nur für US-Ticker verfügbar.")
+        return self.insider_provider.get_trades(
+            ticker, as_of_date, start_date, end_date, refresh
+        )
+
+    def get_insider_signal(self, ticker: str, as_of_date: Optional[str] = None) -> dict:
+        trades = self.get_insider_trades(ticker, as_of_date)
+        return self.insider_provider.score_trade_signal(trades)
