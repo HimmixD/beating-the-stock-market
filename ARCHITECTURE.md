@@ -7,14 +7,17 @@ Quantitative stock analysis project with a point-in-time (PIT) data layer.
 ```
 src/pit_layer/         # Core PIT data layer
   cache/               # SQLite persistence (SQLiteStore)
-  clients/             # External API clients (SEC, OpenBB, yfinance)
+  clients/             # External API clients (SEC, OpenBB, yfinance, prediction markets)
   providers/           # Data-fetching + PIT logic
     insider_provider.py # SEC Form 3/4/5 and ownership context
   router.py            # Entry point: PitRouter
   utils.py             # Concept name mapping for SEC XBRL tags
 tests/                 # Unit and integration tests
 scripts/               # Explicit usage examples
-strategy_layer/        # Backtesting, strategies, risk and statistics
+quant_engine/          # Black-Scholes, derivative estimates and capped Kelly sizing
+strategy_layer/        # Daily/event backtesting, strategies, risk and statistics
+execution/             # Broker-neutral order model and manual Trade Republic bridge
+dashboard/             # Daily and prediction-market Streamlit views
 ```
 
 ## Data Flow
@@ -39,6 +42,12 @@ strategy_layer/        # Backtesting, strategies, risk and statistics
 | `clients/sec_client.py` | Rate-limited SEC API client |
 | `clients/openbb_client.py` | OpenBB wrapper |
 | `clients/price_client.py` | yfinance OHLCV + splits |
+| `clients/polymarket_client.py` | Gamma metadata + CLOB probability history |
+| `clients/kalshi_client.py` | Public markets + candlestick probabilities |
+| `strategy_layer/backtest_engine.py` | Event history aligned backward to prices |
+| `quant_engine/black_scholes.py` | BSM pricing, Greeks, IV solver and IV-crush scenario |
+| `quant_engine/kelly_sizer.py` | Fractional Kelly with a hard allocation cap |
+| `execution/broker_interface.py` | Broker-neutral instruction and manual TR payload |
 | `utils.py` | `SEC_CONCEPT_MAP` for XBRL → friendly concept names |
 
 ## Conventions
@@ -56,3 +65,22 @@ strategy_layer/        # Backtesting, strategies, risk and statistics
   `InsiderProvider.set_person_profile()` is the explicit reviewed enrichment
   point; role-based influence scores are only a transparent starting heuristic.
 - `pytest` is the test runner; network tests require `SEC_USER_AGENT` in `.env`.
+
+## Event-driven prediction markets
+
+The event dashboard is ticker-centered. Live discovery paginates both public
+providers, resolves direct/competitor/supply-chain entities, classifies YES
+outcome polarity, and caches market metadata, links, and probability snapshots.
+Ticker backtests refresh matching open and settled markets and daily histories
+before execution. `ticker_market_links` includes the provider in its key so
+markets with identical provider-local IDs do not collide. PIT queries exclude
+markets created after the timestamp and select only the latest probability at
+or before it; positions are delayed by one bar. Fractional Kelly position sizes
+are capped. Retail derivative prices are estimates, not broker quotes.
+
+The Streamlit app retains its daily research tab and adds an event backtest and
+live manual order assistant:
+
+```text
+streamlit run app.py
+```

@@ -1,6 +1,7 @@
 from pit_layer.cache.sqlite_store import SQLiteStore
 from pit_layer.providers.global_provider import GlobalProvider
 
+
 class MockOpenBBClient:
     """Mock-Client, der strukturierte OpenBB-Daten simuliert, ohne das Internet zu belasten."""
     def fetch_fundamentals(self, ticker: str, statement_type: str = "income"):
@@ -35,3 +36,11 @@ def test_global_provider_saving_and_retrieval(tmp_path):
     assert result is not None, "GlobalProvider konnte den gecachten Wert nicht abrufen!"
     assert result["val"] == 150000000.0
     assert result["form"] == "ANNUAL"
+
+
+def test_global_provider_without_openbb_returns_no_data(tmp_path, monkeypatch):
+    store = SQLiteStore(db_path=str(tmp_path / "test_database.db"))
+    provider = GlobalProvider(cache=store, client=None)
+    monkeypatch.setattr(provider, "client", None)
+
+    assert provider.get_value("TEST.VI", "NetIncome", 2023) is None

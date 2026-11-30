@@ -1,4 +1,4 @@
-"""Bloomberg-inspired local dashboard for daily strategy research.
+"""Research dashboard for daily equity and prediction-market event strategies.
 
 Run with:
     streamlit run app.py
@@ -11,9 +11,9 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
+from dashboard.event_dashboard import render_event_dashboard
 from pit_layer.router import PitRouter
-from strategy_layer.ui.backtest_service import BacktestService, STRATEGIES
-
+from strategy_layer.ui.backtest_service import STRATEGIES, BacktestService
 
 st.set_page_config(
     page_title="BTSM Terminal",
@@ -55,10 +55,7 @@ def run_backtest(
     )
 
 
-def main() -> None:
-    st.title("BTSM TERMINAL")
-    st.caption("POINT-IN-TIME RESEARCH  |  DAILY MARKET DATA  |  PAPER TRADING WORKBENCH")
-
+def _render_daily_backtest() -> None:
     with st.sidebar:
         st.header("RUN CONFIG")
         ticker = st.text_input("Ticker", "AAPL").strip().upper()
@@ -70,7 +67,9 @@ def main() -> None:
             pair_ticker = st.text_input("Pair ticker", "MSFT").strip().upper()
         start = st.date_input("Start", date.today() - timedelta(days=365 * 3))
         end = st.date_input("End", date.today())
-        capital = st.number_input("Initial capital", min_value=100.0, value=100_000.0, step=10_000.0)
+        capital = st.number_input(
+            "Initial capital", min_value=100.0, value=100_000.0, step=10_000.0
+        )
         costs = st.number_input("Transaction costs (bps)", min_value=0.0, value=5.0, step=0.5)
         window = st.number_input("Band lookback", min_value=2, value=20, step=1)
         deviations = st.number_input("Band deviations", min_value=0.1, value=2.0, step=0.1)
@@ -78,7 +77,7 @@ def main() -> None:
             "Insider influence threshold", min_value=0.0, max_value=1.0,
             value=0.7, step=0.1, disabled=strategy_key != "insider",
         )
-        run = st.button("RUN BACKTEST", type="primary", use_container_width=True)
+        run = st.button("RUN DAILY BACKTEST", type="primary", use_container_width=True)
         show_insiders = st.checkbox("SEC insider trades anzeigen", value=False)
 
     selected = next(item for item in STRATEGIES if item.key == strategy_key)
@@ -157,6 +156,18 @@ def main() -> None:
                 st.info("Keine Form-3/4/5-Käufe im gewählten Zeitraum.")
         except (ConnectionError, ValueError) as exc:
             st.error(f"SEC-Daten konnten nicht geladen werden: {exc}")
+
+
+def main() -> None:
+    st.title("BTSM TERMINAL")
+    st.caption(
+        "POINT-IN-TIME RESEARCH  |  EVENT-DRIVEN BACKTESTING  |  MANUAL TRADE ASSISTANT"
+    )
+    daily_tab, event_tab = st.tabs(["Daily research", "Prediction-market events"])
+    with daily_tab:
+        _render_daily_backtest()
+    with event_tab:
+        render_event_dashboard()
 
 
 if __name__ == "__main__":

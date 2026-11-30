@@ -51,10 +51,16 @@ Start the local Bloomberg-inspired research terminal with:
 streamlit run app.py
 ```
 
-The dashboard currently provides daily historical backtests, equity and risk
-metrics, current position state, and an explainable signal table. New strategies
-should be registered in `strategy_layer/ui/backtest_service.py`; this keeps the
-UI independent from strategy implementation details.
+The dashboard includes the existing daily backtest and a ticker-centered
+prediction-market view. Enter a ticker to discover open Polymarket and Kalshi
+markets, classify direct/competitor/supply-chain effects, and cache live
+snapshots. The ticker backtest automatically discovers open and settled
+markets, downloads daily probability history plus underlying prices, and stores
+the data locally. Its PIT signals only use markets created and probability
+snapshots available by each price timestamp; positions are delayed one bar and
+Fractional Kelly sizing is capped. The derivative tab offers a directional
+Trade Republic manual order plan; modeled derivative prices are estimates, not
+executable quotes.
 
 ## SEC insider data
 

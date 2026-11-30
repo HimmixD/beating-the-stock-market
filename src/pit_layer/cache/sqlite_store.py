@@ -1,5 +1,7 @@
+import json
 import sqlite3
-from typing import Optional, List, Tuple
+from typing import List, Optional, Tuple
+
 
 class SQLiteStore:
     def __init__(self, db_path: str = "database.db"):
@@ -38,6 +40,88 @@ class SQLiteStore:
                 )
             """)
             cursor.execute("""
+                CREATE TABLE IF NOT EXISTS prediction_markets (
+                    market_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    ticker_mapping TEXT,
+                    slug TEXT,
+                    created_at TEXT,
+                    end_date TEXT,
+                    volume REAL,
+                    outcome_prices TEXT,
+                    clob_token_ids TEXT,
+                    metadata TEXT,
+                    PRIMARY KEY (market_id, source)
+                )
+            """)
+            columns = {
+                row[1] for row in cursor.execute(
+                    "PRAGMA table_info(prediction_markets)"
+                ).fetchall()
+            }
+            for name, column_type in (
+                ("slug", "TEXT"),
+                ("created_at", "TEXT"),
+                ("volume", "REAL"),
+                ("outcome_prices", "TEXT"),
+                ("clob_token_ids", "TEXT"),
+            ):
+                if name not in columns:
+                    cursor.execute(
+                        f"ALTER TABLE prediction_markets ADD COLUMN {name} {column_type}"
+                    )
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS prediction_history (
+                    market_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    probability REAL NOT NULL,
+                    volume REAL,
+                    PRIMARY KEY (market_id, source, timestamp)
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS ticker_market_links (
+                    ticker TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    relation TEXT NOT NULL,
+                    polarity REAL NOT NULL,
+                    confidence REAL NOT NULL,
+                    base_weight REAL NOT NULL,
+                    PRIMARY KEY (ticker, market_id, source)
+                )
+            """)
+            link_columns = {
+                row[1] for row in cursor.execute(
+                    "PRAGMA table_info(ticker_market_links)"
+                ).fetchall()
+            }
+            if "source" not in link_columns:
+                cursor.execute(
+                    "ALTER TABLE ticker_market_links RENAME TO ticker_market_links_legacy"
+                )
+                cursor.execute("""
+                    CREATE TABLE ticker_market_links (
+                        ticker TEXT NOT NULL,
+                        market_id TEXT NOT NULL,
+                        source TEXT NOT NULL DEFAULT '',
+                        relation TEXT NOT NULL,
+                        polarity REAL NOT NULL,
+                        confidence REAL NOT NULL,
+                        base_weight REAL NOT NULL,
+                        PRIMARY KEY (ticker, market_id, source)
+                    )
+                """)
+                cursor.execute("""
+                    INSERT INTO ticker_market_links
+                    (ticker, market_id, source, relation, polarity, confidence, base_weight)
+                    SELECT ticker, market_id, '', relation, polarity, confidence, base_weight
+                    FROM ticker_market_links_legacy
+                """)
+                cursor.execute("DROP TABLE ticker_market_links_legacy")
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS insider_trades (
                     ticker TEXT NOT NULL,
                     person_name TEXT NOT NULL,
@@ -62,6 +146,228 @@ class SQLiteStore:
                 )
             """)
             conn.commit()
+
+    @staticmethod
+    def _normalize_timestamp(timestamp: str) -> str:
+        """Normalize comparable timestamps to UTC before storing or querying."""
+        from datetime import datetime, timezone
+
+        value = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        )
+
+    def save_prediction_markets(self, records: list[dict]) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany("""
+                INSERT OR REPLACE INTO prediction_markets
+                (market_id, source, question, ticker_mapping, slug, created_at,
+                 end_date, volume, outcome_prices, clob_token_ids, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                (
+                    str(record["market_id"]),
+                    str(record["source"]),
+                    str(record["question"]),
+                    json.dumps(record["ticker_mapping"])
+                    if isinstance(record.get("ticker_mapping"), (dict, list))
+                    else record.get("ticker_mapping"),
+                    record.get("slug"),
+                    self._normalize_timestamp(record["created_at"])
+                    if record.get("created_at") else None,
+                    record.get("end_date"),
+                    record.get("volume"),
+                    json.dumps(record.get("outcome_prices", [])),
+                    json.dumps(record.get("clob_token_ids", [])),
+                    json.dumps(record.get("metadata", {}), sort_keys=True),
+                )
+                for record in records
+            ])
+
+    def get_prediction_markets(
+        self, source: Optional[str] = None, ticker_mapping: Optional[str] = None
+    ) -> list[dict]:
+        query = """
+            SELECT market_id, source, question, ticker_mapping, slug, created_at,
+                   end_date, volume, outcome_prices, clob_token_ids, metadata
+            FROM prediction_markets WHERE 1 = 1
+        """
+        params: list[str] = []
+        if source:
+            query += " AND source = ?"
+            params.append(source)
+        if ticker_mapping:
+            query += " AND ticker_mapping LIKE ?"
+            params.append(f"%{ticker_mapping}%")
+        query += " ORDER BY end_date, market_id"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute(query, params).fetchall()]
+        for row in rows:
+            if row["metadata"]:
+                row["metadata"] = json.loads(row["metadata"])
+            for key in ("outcome_prices", "clob_token_ids"):
+                row[key] = json.loads(row[key]) if row[key] else []
+            if row["ticker_mapping"]:
+                try:
+                    row["ticker_mapping"] = json.loads(row["ticker_mapping"])
+                except json.JSONDecodeError:
+                    pass
+        return rows
+
+    def save_ticker_market_link(
+        self,
+        ticker: str,
+        market_id: str,
+        relation: str,
+        polarity: float,
+        confidence: float,
+        base_weight: float,
+        source: str = "",
+    ) -> None:
+        if relation not in {"direct", "subsidiary", "competitor", "supply_chain"}:
+            raise ValueError(f"Unbekannter Marktbeziehungstyp: {relation}")
+        if polarity not in {-1.0, 0.0, 1.0}:
+            raise ValueError("Polarität muss -1.0, 0.0 oder 1.0 sein.")
+        if not 0 <= confidence <= 1 or base_weight < 0:
+            raise ValueError("Confidence oder Basisgewicht ungültig.")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO ticker_market_links
+                (ticker, market_id, source, relation, polarity, confidence, base_weight)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                ticker.upper(), market_id, source, relation, polarity, confidence, base_weight
+            ))
+
+    def get_ticker_market_links(self, ticker: str) -> list[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [
+                dict(row) for row in conn.execute(
+                    "SELECT * FROM ticker_market_links WHERE ticker = ?",
+                    (ticker.upper(),),
+                ).fetchall()
+            ]
+
+    def get_ticker_markets_pit(self, ticker: str, as_of_timestamp: str) -> list[dict]:
+        as_of = self._normalize_timestamp(as_of_timestamp)
+        query = """
+            SELECT pm.market_id, pm.source, pm.question, pm.slug, pm.created_at,
+                   pm.end_date, pm.volume, pm.outcome_prices, pm.clob_token_ids,
+                   pm.metadata, l.relation, l.polarity, l.confidence, l.base_weight,
+                   h.timestamp AS probability_timestamp, h.probability,
+                   COALESCE(h.volume, pm.volume) AS history_volume
+            FROM ticker_market_links AS l
+            JOIN prediction_markets AS pm
+              ON pm.market_id = l.market_id
+             AND (
+                 l.source = pm.source
+                 OR (
+                     l.source = ''
+                     AND NOT EXISTS (
+                         SELECT 1 FROM ticker_market_links AS exact_link
+                         WHERE exact_link.ticker = l.ticker
+                           AND exact_link.market_id = l.market_id
+                           AND exact_link.source = pm.source
+                     )
+                 )
+             )
+            JOIN prediction_history AS h
+              ON h.market_id = pm.market_id AND h.source = pm.source
+            WHERE l.ticker = ?
+              AND pm.created_at IS NOT NULL AND pm.created_at <= ?
+              AND h.timestamp = (
+                  SELECT MAX(h2.timestamp)
+                  FROM prediction_history AS h2
+                  WHERE h2.market_id = pm.market_id
+                    AND h2.source = pm.source
+                    AND h2.timestamp <= ?
+              )
+            ORDER BY pm.created_at, pm.market_id
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute(
+                query, (ticker.upper(), as_of, as_of)
+            ).fetchall()]
+        for row in rows:
+            row["metadata"] = json.loads(row["metadata"]) if row["metadata"] else {}
+            for key in ("outcome_prices", "clob_token_ids"):
+                row[key] = json.loads(row[key]) if row[key] else []
+        return rows
+
+    def save_prediction_history(self, records: list[dict]) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany("""
+                INSERT OR REPLACE INTO prediction_history
+                (market_id, source, timestamp, probability, volume)
+                VALUES (?, ?, ?, ?, ?)
+            """, [
+                (
+                    str(record["market_id"]),
+                    str(record["source"]),
+                    self._normalize_timestamp(str(record["timestamp"])),
+                    float(record["probability"]),
+                    record.get("volume"),
+                )
+                for record in records
+            ])
+
+    def get_probability_pit(
+        self, market_id: str, as_of_timestamp: str, source: Optional[str] = None
+    ) -> Optional[dict]:
+        query = """
+            SELECT market_id, source, timestamp, probability, volume
+            FROM prediction_history
+            WHERE market_id = ? AND timestamp <= ?
+        """
+        params: list[object] = [
+            market_id, self._normalize_timestamp(as_of_timestamp)
+        ]
+        if source:
+            query += " AND source = ?"
+            params.append(source)
+        query += " ORDER BY timestamp DESC LIMIT 1"
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(query, params).fetchone()
+        if row is None:
+            return None
+        return {
+            "market_id": row[0],
+            "source": row[1],
+            "timestamp": row[2],
+            "probability": row[3],
+            "volume": row[4],
+        }
+
+    def get_prediction_history(
+        self,
+        market_id: str,
+        start_timestamp: Optional[str] = None,
+        end_timestamp: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> list[dict]:
+        query = """
+            SELECT market_id, source, timestamp, probability, volume
+            FROM prediction_history WHERE market_id = ?
+        """
+        params: list[object] = [market_id]
+        if source:
+            query += " AND source = ?"
+            params.append(source)
+        if start_timestamp:
+            query += " AND timestamp >= ?"
+            params.append(self._normalize_timestamp(start_timestamp))
+        if end_timestamp:
+            query += " AND timestamp <= ?"
+            params.append(self._normalize_timestamp(end_timestamp))
+        query += " ORDER BY timestamp"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
 
     @staticmethod
     def _ensure_financial_facts_schema(cursor: sqlite3.Cursor) -> None:

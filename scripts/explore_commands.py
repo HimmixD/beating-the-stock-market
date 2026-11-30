@@ -7,8 +7,11 @@ aktueller, vollständig getesteter Data Layer (Version 1.0)
 für deine kommenden Backtesting-Strategien bereitstellt.
 """
 
-from pit_layer.router import PitRouter
 from pit_layer.clients.price_client import PriceClient
+from pit_layer.router import PitRouter
+from quant_engine.black_scholes import black_scholes_greeks
+from quant_engine.kelly_sizer import FractionalKellySizer
+
 
 def run_all_commands():
     print("==================================================")
@@ -67,6 +70,31 @@ def run_all_commands():
     print("   - 'equity' (Eigenkapital)")
     print("   - 'operating_cash_flow' (Operativer Cashflow)")
     print("   - 'capex' (Investitionsausgaben)")
+
+    # ----------------------------------------------------
+    # 5. PREDICTION-MARKET DATA & PIT CACHE
+    # ----------------------------------------------------
+    print("\n[5] PREDICTION-MARKET CLIENTS (kostenlose öffentliche APIs)")
+    print("-> PolymarketClient().fetch_markets(active=True, limit=100)")
+    print("-> PolymarketClient().fetch_probability_history(token_id, start_timestamp, end_timestamp)")
+    print("-> KalshiClient().fetch_markets(status='open', series_ticker='FED')")
+    print("-> SQLiteStore().save_prediction_markets(records)")
+    print("-> SQLiteStore().save_prediction_history(records)")
+    print("-> SQLiteStore().get_probability_pit(market_id, as_of_timestamp, source)")
+    print("-> TickerMarketDiscoveryEngine(store).get_ticker_signal('AMZN')")
+    print("-> TickerMarketDiscoveryEngine(store).refresh_ticker_history(ticker, start, end)")
+    print("   Live discovery matches both providers; historical backtests refresh and cache")
+    print("   only ticker-related markets and query each timestamp strictly point-in-time.")
+
+    # ----------------------------------------------------
+    # 6. OPTIONS, FRACTIONAL KELLY & EVENT BACKTEST
+    # ----------------------------------------------------
+    print("\n[6] QUANT ENGINE")
+    greeks = black_scholes_greeks(100.0, 100.0, 0.5, 0.03, 0.25, "call")
+    print(f"-> Black-Scholes Call-Fair-Value bei Beispielparametern: {greeks.price:.4f}")
+    risk = FractionalKellySizer(fraction=0.25, max_fraction=0.05)
+    print(f"-> Kelly-Einsatz bei p=0.60, b=1.5: {risk.size_fraction(0.60, 1.5):.2%}")
+    print("-> streamlit run app.py öffnet Daily- und Event-Research-Dashboard")
 
     print("\n==================================================")
     print(" DATA LAYER BEREIT & VOLLSTÄNDIG FUNKTIONSFÄHIG!")

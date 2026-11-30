@@ -1,7 +1,13 @@
-import pandas as pd
+import logging
 from typing import Optional
-from pit_layer.providers.base import BaseProvider
+
+import pandas as pd
+
 from pit_layer.clients.openbb_client import OpenBBClient
+from pit_layer.providers.base import BaseProvider
+
+logger = logging.getLogger(__name__)
+
 
 class GlobalProvider(BaseProvider):
     def __init__(self, cache, client: OpenBBClient = None):
@@ -63,14 +69,13 @@ class GlobalProvider(BaseProvider):
         result = self.cache.get_pit_value(ticker, concept, year, period, as_of_date)
         if result is not None:
             return self._enrich_result(result, as_of_date)
-            
-        print(f"Lade initial Global/OpenBB Daten für {ticker}...")
-        try:
-            self.fetch_and_cache(ticker)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Global-Daten für {ticker} konnten nicht geladen werden."
-            ) from exc
+
+        if self.client is None:
+            logger.warning("OpenBB für globale Fundamentaldaten nicht verfügbar: %s", ticker)
+            return None
+
+        logger.info("Lade initial Global/OpenBB-Daten für %s", ticker)
+        self.fetch_and_cache(ticker)
             
         result = self.cache.get_pit_value(ticker, concept, year, period, as_of_date)
         if result is not None:
