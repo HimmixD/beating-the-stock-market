@@ -40,6 +40,13 @@ class SQLiteStore:
                 )
             """)
             cursor.execute("""
+                CREATE TABLE IF NOT EXISTS market_sync_log (
+                    source TEXT PRIMARY KEY,
+                    synced_at TEXT NOT NULL,
+                    markets_seen INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS prediction_markets (
                     market_id TEXT NOT NULL,
                     source TEXT NOT NULL,
@@ -49,6 +56,9 @@ class SQLiteStore:
                     created_at TEXT,
                     end_date TEXT,
                     volume REAL,
+                    liquidity REAL,
+                    smart_money_prob REAL,
+                    is_disputed INTEGER NOT NULL DEFAULT 0,
                     outcome_prices TEXT,
                     clob_token_ids TEXT,
                     metadata TEXT,
@@ -64,6 +74,9 @@ class SQLiteStore:
                 ("slug", "TEXT"),
                 ("created_at", "TEXT"),
                 ("volume", "REAL"),
+                ("liquidity", "REAL"),
+                ("smart_money_prob", "REAL"),
+                ("is_disputed", "INTEGER NOT NULL DEFAULT 0"),
                 ("outcome_prices", "TEXT"),
                 ("clob_token_ids", "TEXT"),
             ):
@@ -78,9 +91,26 @@ class SQLiteStore:
                     timestamp TEXT NOT NULL,
                     probability REAL NOT NULL,
                     volume REAL,
+                    smart_money_prob REAL,
+                    liquidity REAL,
+                    is_disputed INTEGER,
                     PRIMARY KEY (market_id, source, timestamp)
                 )
             """)
+            history_columns = {
+                row[1] for row in cursor.execute(
+                    "PRAGMA table_info(prediction_history)"
+                ).fetchall()
+            }
+            for name, column_type in (
+                ("smart_money_prob", "REAL"),
+                ("liquidity", "REAL"),
+                ("is_disputed", "INTEGER"),
+            ):
+                if name not in history_columns:
+                    cursor.execute(
+                        f"ALTER TABLE prediction_history ADD COLUMN {name} {column_type}"
+                    )
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS ticker_market_links (
                     ticker TEXT NOT NULL,
@@ -164,8 +194,9 @@ class SQLiteStore:
             conn.executemany("""
                 INSERT OR REPLACE INTO prediction_markets
                 (market_id, source, question, ticker_mapping, slug, created_at,
-                 end_date, volume, outcome_prices, clob_token_ids, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 end_date, volume, liquidity, smart_money_prob, is_disputed,
+                 outcome_prices, clob_token_ids, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [
                 (
                     str(record["market_id"]),
@@ -179,6 +210,9 @@ class SQLiteStore:
                     if record.get("created_at") else None,
                     record.get("end_date"),
                     record.get("volume"),
+                    record.get("liquidity"),
+                    record.get("smart_money_prob"),
+                    int(bool(record.get("is_disputed", False))),
                     json.dumps(record.get("outcome_prices", [])),
                     json.dumps(record.get("clob_token_ids", [])),
                     json.dumps(record.get("metadata", {}), sort_keys=True),
@@ -191,7 +225,8 @@ class SQLiteStore:
     ) -> list[dict]:
         query = """
             SELECT market_id, source, question, ticker_mapping, slug, created_at,
-                   end_date, volume, outcome_prices, clob_token_ids, metadata
+                   end_date, volume, liquidity, smart_money_prob, is_disputed,
+                   outcome_prices, clob_token_ids, metadata
             FROM prediction_markets WHERE 1 = 1
         """
         params: list[str] = []
@@ -208,6 +243,7 @@ class SQLiteStore:
         for row in rows:
             if row["metadata"]:
                 row["metadata"] = json.loads(row["metadata"])
+            row["is_disputed"] = bool(row["is_disputed"])
             for key in ("outcome_prices", "clob_token_ids"):
                 row[key] = json.loads(row[key]) if row[key] else []
             if row["ticker_mapping"]:
@@ -256,10 +292,11 @@ class SQLiteStore:
         as_of = self._normalize_timestamp(as_of_timestamp)
         query = """
             SELECT pm.market_id, pm.source, pm.question, pm.slug, pm.created_at,
-                   pm.end_date, pm.volume, pm.outcome_prices, pm.clob_token_ids,
+                   pm.end_date, pm.outcome_prices, pm.clob_token_ids,
                    pm.metadata, l.relation, l.polarity, l.confidence, l.base_weight,
                    h.timestamp AS probability_timestamp, h.probability,
-                   COALESCE(h.volume, pm.volume) AS history_volume
+                   h.volume AS history_volume, h.smart_money_prob,
+                   h.liquidity, h.is_disputed
             FROM ticker_market_links AS l
             JOIN prediction_markets AS pm
               ON pm.market_id = l.market_id
@@ -297,14 +334,41 @@ class SQLiteStore:
             row["metadata"] = json.loads(row["metadata"]) if row["metadata"] else {}
             for key in ("outcome_prices", "clob_token_ids"):
                 row[key] = json.loads(row[key]) if row[key] else []
+            if row["is_disputed"] is not None:
+                row["is_disputed"] = bool(row["is_disputed"])
         return rows
+
+    def record_market_sync(
+        self, source: str, synced_at: str, markets_seen: int
+    ) -> None:
+        if not source or markets_seen < 0:
+            raise ValueError("Quelle und nicht-negative Marktzahlen sind erforderlich.")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO market_sync_log
+                (source, synced_at, markets_seen) VALUES (?, ?, ?)
+            """, (
+                source,
+                self._normalize_timestamp(synced_at),
+                int(markets_seen),
+            ))
+
+    def get_latest_market_sync(self) -> Optional[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT source, synced_at, markets_seen
+                FROM market_sync_log ORDER BY synced_at DESC LIMIT 1
+            """).fetchone()
+        return dict(row) if row else None
 
     def save_prediction_history(self, records: list[dict]) -> None:
         with sqlite3.connect(self.db_path) as conn:
             conn.executemany("""
                 INSERT OR REPLACE INTO prediction_history
-                (market_id, source, timestamp, probability, volume)
-                VALUES (?, ?, ?, ?, ?)
+                (market_id, source, timestamp, probability, volume,
+                 smart_money_prob, liquidity, is_disputed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, [
                 (
                     str(record["market_id"]),
@@ -312,6 +376,12 @@ class SQLiteStore:
                     self._normalize_timestamp(str(record["timestamp"])),
                     float(record["probability"]),
                     record.get("volume"),
+                    record.get("smart_money_prob"),
+                    record.get("liquidity"),
+                    (
+                        int(bool(record["is_disputed"]))
+                        if record.get("is_disputed") is not None else None
+                    ),
                 )
                 for record in records
             ])
@@ -320,7 +390,8 @@ class SQLiteStore:
         self, market_id: str, as_of_timestamp: str, source: Optional[str] = None
     ) -> Optional[dict]:
         query = """
-            SELECT market_id, source, timestamp, probability, volume
+            SELECT market_id, source, timestamp, probability, volume,
+                   smart_money_prob, liquidity, is_disputed
             FROM prediction_history
             WHERE market_id = ? AND timestamp <= ?
         """
@@ -341,6 +412,9 @@ class SQLiteStore:
             "timestamp": row[2],
             "probability": row[3],
             "volume": row[4],
+            "smart_money_prob": row[5],
+            "liquidity": row[6],
+            "is_disputed": bool(row[7]) if row[7] is not None else None,
         }
 
     def get_prediction_history(
@@ -351,7 +425,8 @@ class SQLiteStore:
         source: Optional[str] = None,
     ) -> list[dict]:
         query = """
-            SELECT market_id, source, timestamp, probability, volume
+            SELECT market_id, source, timestamp, probability, volume,
+                   smart_money_prob, liquidity, is_disputed
             FROM prediction_history WHERE market_id = ?
         """
         params: list[object] = [market_id]
@@ -367,7 +442,11 @@ class SQLiteStore:
         query += " ORDER BY timestamp"
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            return [dict(row) for row in conn.execute(query, params).fetchall()]
+            rows = [dict(row) for row in conn.execute(query, params).fetchall()]
+        for row in rows:
+            if row["is_disputed"] is not None:
+                row["is_disputed"] = bool(row["is_disputed"])
+        return rows
 
     @staticmethod
     def _ensure_financial_facts_schema(cursor: sqlite3.Cursor) -> None:
@@ -464,7 +543,7 @@ class SQLiteStore:
             query += " AND accepted <= ?"
             params.append(as_of_date)
 
-        query += " ORDER BY accepted DESC LIMIT 1"
+        query += " ORDER BY accepted DESC, end_date DESC, start_date DESC LIMIT 1"
 
         with sqlite3.connect(self.db_path) as conn:
             res = conn.execute(query, params).fetchone()
@@ -479,6 +558,23 @@ class SQLiteStore:
                     "end": res[6],
                 }
             return None
+
+    def get_available_concepts(self, ticker: str) -> list[str]:
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT concept FROM financial_facts "
+                "WHERE ticker = ? ORDER BY concept",
+                (ticker.upper(),),
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def get_financial_fact_count(self, ticker: str) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM financial_facts WHERE ticker = ?",
+                (ticker.upper(),),
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def save_splits(self, records: list):
         """Erwartet eine Liste von Tuples: (ticker, date, split_ratio)"""

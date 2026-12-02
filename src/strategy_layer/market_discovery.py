@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +13,11 @@ from pit_layer.clients.kalshi_client import KalshiClient
 from pit_layer.clients.polymarket_client import PolymarketClient
 from strategy_layer.entity_resolver import TickerEntityResolver
 from strategy_layer.polarity_classifier import MarketPolarityClassifier
+from strategy_layer.sp500_universe import (
+    SP500_LIQUID_CORE,
+    is_sp500_ticker,
+    normalize_sp500_ticker,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,87 +33,183 @@ class TickerMarketDiscoveryEngine:
         polarity_classifier: MarketPolarityClassifier | None = None,
     ) -> None:
         self.store = store
-        self.polymarket_client = polymarket_client or PolymarketClient()
-        self.kalshi_client = kalshi_client or KalshiClient()
-        self.entity_resolver = entity_resolver or TickerEntityResolver()
-        self.polarity_classifier = polarity_classifier or MarketPolarityClassifier()
+        self.polymarket_client = polymarket_client or PolymarketClient(
+            timeout=8, max_retries=2
+        )
+        self.kalshi_client = kalshi_client or KalshiClient(
+            timeout=8, max_retries=2
+        )
+        self.entity_resolver = entity_resolver or TickerEntityResolver(known_only=True)
+        self.polarity_classifier = polarity_classifier or MarketPolarityClassifier(
+            enable_ollama_fallback=False
+        )
 
     def get_ticker_signal(
         self, ticker: str, as_of_date: str | None = None
     ) -> dict:
-        symbol = ticker.strip().upper()
+        symbol = normalize_sp500_ticker(ticker)
         if not symbol:
             raise ValueError("Ticker darf nicht leer sein.")
-        if as_of_date is None:
-            return self._get_live_signal(symbol)
-        timestamp = self.store._normalize_timestamp(as_of_date)
+        if not is_sp500_ticker(symbol):
+            raise ValueError(f"{symbol} ist nicht Teil der S&P 500 Core-Liste.")
+        timestamp = self.store._normalize_timestamp(
+            as_of_date or datetime.now(timezone.utc).isoformat()
+        )
         return self._aggregate(
             symbol,
             self.store.get_ticker_markets_pit(symbol, timestamp),
             timestamp,
-            mode="pit",
+            mode="pit" if as_of_date else "cache",
         )
 
-    def _get_live_signal(self, ticker: str) -> dict:
+    def sync_live_markets(
+        self,
+        tickers: tuple[str, ...] = SP500_LIQUID_CORE,
+        *,
+        progress_callback: Callable[[int, int, str, int], None] | None = None,
+    ) -> dict:
+        """Fetch bounded live pages once, then cache only markets matching the watchlist."""
+        symbols = tuple(dict.fromkeys(normalize_sp500_ticker(t) for t in tickers))
+        invalid = [symbol for symbol in symbols if not is_sp500_ticker(symbol)]
+        if invalid:
+            raise ValueError(f"Nicht unterstützte S&P 500 Ticker: {', '.join(invalid)}")
         timestamp = datetime.now(timezone.utc).isoformat()
-        discovered: list[dict] = []
-        for client in (self.polymarket_client, self.kalshi_client):
-            discovered.extend(client.fetch_all_markets(include_closed=False))
+        clients = (
+            ("polymarket", self.polymarket_client),
+            ("kalshi", self.kalshi_client),
+        )
+        fetched: dict[str, list[dict]] = {}
+        for index, (source, client) in enumerate(clients, start=1):
+            self._report_progress(
+                progress_callback, index - 1, len(clients),
+                f"{source.title()}-Märkte werden geladen", 0,
+            )
+            markets = client.fetch_all_markets(include_closed=False)
+            if source == "polymarket":
+                hygiene_filter = getattr(client, "filter_valid_markets", None)
+                if callable(hygiene_filter):
+                    markets = hygiene_filter(markets)
+            fetched[source] = markets
+            self._report_progress(
+                progress_callback, index, len(clients),
+                f"{source.title()}: {len(markets)} Märkte geladen", 0,
+            )
 
-        candidates: list[dict] = []
-        market_records: list[dict] = []
-        history_records: list[dict] = []
-        for market in discovered:
-            market_records.append(market)
-            entity = self.entity_resolver.match_market(ticker, market["question"])
-            if entity is None:
+        all_markets = [
+            market for source_markets in fetched.values()
+            for market in source_markets
+        ]
+        total = len(clients) + len(all_markets)
+        self._report_progress(
+            progress_callback, len(clients), total,
+            f"{len(all_markets)} Märkte geladen; Watchlist-Zuordnung läuft", 0,
+        )
+        market_records: dict[tuple[str, str], dict] = {}
+        history_records: dict[tuple[str, str], dict] = {}
+        matched_counts = {symbol: 0 for symbol in symbols}
+        seen_links: set[tuple[str, str, str]] = set()
+        for index, market in enumerate(all_markets, start=1):
+            source = str(market.get("source") or "")
+            market_id = str(market.get("market_id") or "")
+            if not source or not market_id or not market.get("question"):
+                logger.warning("Skipping malformed market without identity/question")
                 continue
-            classification = self.polarity_classifier.classify(
-                market["question"], entity.relation
-            )
-            market_id = market["market_id"]
-            self.store.save_ticker_market_link(
-                ticker,
-                market_id,
-                entity.relation,
-                classification["polarity"],
-                classification["confidence"],
-                entity.base_weight,
-                source=market["source"],
-            )
-            probability = self._current_probability(market)
-            if probability is None:
+            if source == "polymarket" and PolymarketClient._has_active_dispute(market):
                 continue
-            history_records.append({
-                "market_id": market_id,
-                "source": market["source"],
-                "timestamp": timestamp,
-                "probability": probability,
-                "volume": market.get("volume"),
-            })
-            candidates.append({
-                **market,
-                "relation": entity.relation,
-                "polarity": classification["polarity"],
-                "confidence": classification["confidence"],
-                "base_weight": entity.base_weight,
-                "probability": probability,
-                "probability_timestamp": timestamp,
-                "history_volume": market.get("volume"),
-            })
+            matched = False
+            for symbol in symbols:
+                entity = self.entity_resolver.match_market(
+                    symbol, str(market["question"])
+                )
+                if entity is None:
+                    continue
+                matched = True
+                link_key = (symbol, source, market_id)
+                if link_key in seen_links:
+                    continue
+                seen_links.add(link_key)
+                classification = self.polarity_classifier.classify(
+                    str(market["question"]), entity.relation
+                )
+                self.store.save_ticker_market_link(
+                    symbol,
+                    market_id,
+                    entity.relation,
+                    classification["polarity"],
+                    classification["confidence"],
+                    entity.base_weight,
+                    source=source,
+                )
+                matched_counts[symbol] += 1
+            if matched:
+                market_records[(source, market_id)] = market
+                probability = self._current_probability(market)
+                if probability is not None:
+                    history_records[(source, market_id)] = {
+                        "market_id": market_id,
+                        "source": source,
+                        "timestamp": timestamp,
+                        "probability": probability,
+                        "volume": market.get("volume"),
+                        "smart_money_prob": market.get("smart_money_prob"),
+                        "liquidity": market.get("liquidity"),
+                        "is_disputed": market.get("is_disputed"),
+                    }
+            if index % 10 == 0 or index == len(all_markets):
+                self._report_progress(
+                    progress_callback,
+                    len(clients) + index,
+                    total,
+                    f"Watchlist-Zuordnung: {index}/{len(all_markets)} Märkte",
+                    len(market_records),
+                )
+        self._report_progress(
+            progress_callback, total, total, "Watchlist-Zuordnung abgeschlossen",
+            len(market_records),
+        )
+
         if market_records:
-            self.store.save_prediction_markets(market_records)
+            self.store.save_prediction_markets(list(market_records.values()))
         if history_records:
-            self.store.save_prediction_history(history_records)
-        return self._aggregate(ticker, candidates, timestamp, mode="live")
+            self.store.save_prediction_history(list(history_records.values()))
+        for source, markets in fetched.items():
+            self.store.record_market_sync(source, timestamp, len(markets))
+        return {
+            "synced_at": timestamp,
+            "markets_seen": sum(len(markets) for markets in fetched.values()),
+            "markets_cached": len(market_records),
+            "snapshots_cached": len(history_records),
+            "matches_by_ticker": matched_counts,
+        }
+
+    @staticmethod
+    def _report_progress(
+        callback: Callable[[int, int, str, int], None] | None,
+        completed: int,
+        total: int,
+        message: str,
+        found: int,
+    ) -> None:
+        if callback is not None:
+            callback(completed, max(total, 1), message, found)
 
     def refresh_ticker_history(
-        self, ticker: str, start_timestamp: str, end_timestamp: str
+        self,
+        ticker: str,
+        start_timestamp: str,
+        end_timestamp: str,
+        *,
+        max_history_markets: int = 10,
+        progress_callback: Callable[[int, int, str, int], None] | None = None,
     ) -> int:
         """Discover matching active and settled markets and cache daily histories."""
-        symbol = ticker.strip().upper()
+        symbol = normalize_sp500_ticker(ticker)
         if not symbol:
             raise ValueError("Ticker darf nicht leer sein.")
+        if not is_sp500_ticker(symbol):
+            raise ValueError(f"{symbol} ist nicht Teil der S&P 500 Core-Liste.")
+        if max_history_markets <= 0:
+            raise ValueError("max_history_markets muss positiv sein.")
         start = self.store._normalize_timestamp(start_timestamp)
         end = self.store._normalize_timestamp(end_timestamp)
         if start >= end:
@@ -117,11 +219,14 @@ class TickerMarketDiscoveryEngine:
             "polymarket": self.polymarket_client,
             "kalshi": self.kalshi_client,
         }
-        markets = [
-            market
-            for client in clients.values()
-            for market in client.fetch_all_markets(include_closed=True)
-        ]
+        markets = []
+        for source, client in clients.items():
+            discovered = client.fetch_all_markets(include_closed=True)
+            if source == "polymarket":
+                hygiene_filter = getattr(client, "filter_valid_markets", None)
+                if callable(hygiene_filter):
+                    discovered = hygiene_filter(discovered, min_volume_usd=0.0)
+            markets.extend(discovered)
         matching = []
         for market in markets:
             created_at = market.get("created_at")
@@ -136,6 +241,18 @@ class TickerMarketDiscoveryEngine:
             classification = self.polarity_classifier.classify(
                 market["question"], entity.relation
             )
+            matching.append((market, created, entity, classification))
+        history_targets = matching[:min(max_history_markets, 10)]
+        if len(history_targets) < len(matching):
+            logger.warning(
+                "Ticker history fetch capped at %s markets for %s",
+                len(history_targets),
+                symbol,
+            )
+        self.store.save_prediction_markets(
+            [market for market, _, _, _ in history_targets]
+        )
+        for market, _, entity, classification in history_targets:
             self.store.save_ticker_market_link(
                 symbol,
                 market["market_id"],
@@ -145,18 +262,25 @@ class TickerMarketDiscoveryEngine:
                 entity.base_weight,
                 source=market["source"],
             )
-            matching.append((market, created))
-
-        self.store.save_prediction_markets(markets)
         histories = []
         start_epoch = int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp())
         end_epoch = int(datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp())
-        for market, created in matching:
+        history_total = len(history_targets)
+        if progress_callback:
+            self._report_progress(
+                progress_callback, 0, max(history_total, 1),
+                "Historische Markt-Snapshots werden geladen", 0,
+            )
+        for index, (market, created, _, _) in enumerate(history_targets, start=1):
             history_start = max(
                 start_epoch,
                 int(datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()),
             )
             if history_start >= end_epoch:
+                self._report_progress(
+                    progress_callback, index, history_total,
+                    f"Übersprungen: {market['market_id']}", len(histories),
+                )
                 continue
             source = market["source"]
             if source == "polymarket":
@@ -191,6 +315,20 @@ class TickerMarketDiscoveryEngine:
             else:
                 raise ValueError(f"Unbekannte Prediction-Market-Quelle: {source}")
             histories.extend(rows)
+            self._report_progress(
+                progress_callback,
+                index,
+                history_total,
+                f"Historie: {market['market_id']}",
+                len(histories),
+            )
+        self._report_progress(
+            progress_callback,
+            history_total,
+            max(history_total, 1),
+            "Historische Markt-Snapshots abgeschlossen",
+            len(histories),
+        )
         if histories:
             self.store.save_prediction_history(histories)
         return len(histories)
@@ -231,6 +369,7 @@ class TickerMarketDiscoveryEngine:
             polarity = float(market["polarity"])
             confidence = float(market["confidence"])
             volume = max(float(market.get("history_volume") or 0.0), 100.0)
+            metadata = market.get("metadata") or {}
             weight = float(market["base_weight"]) * confidence * math.log1p(volume)
             score = (2 * probability - 1) * polarity
             contribution = score * weight
@@ -241,12 +380,18 @@ class TickerMarketDiscoveryEngine:
                 "market_id": market["market_id"],
                 "slug": market.get("slug"),
                 "question": market["question"],
+                "end_date": market.get("end_date"),
+                "closed": market.get("closed", metadata.get("closed", False)),
+                "is_disputed": market.get(
+                    "is_disputed", metadata.get("is_disputed", False)
+                ),
                 "relation": market["relation"],
                 "polarity": polarity,
                 "polarity_label": (
                     "Bullish" if polarity > 0 else "Bearish" if polarity < 0 else "Neutral"
                 ),
                 "probability": probability,
+                "smart_money_prob": market.get("smart_money_prob"),
                 "probability_timestamp": market.get("probability_timestamp"),
                 "volume": float(market.get("history_volume") or 0.0),
                 "confidence": confidence,

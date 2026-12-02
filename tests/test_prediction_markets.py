@@ -103,7 +103,9 @@ def test_kalshi_market_and_candlestick_parsing():
     client = KalshiClient(session=session, **_client_options())
 
     market = client.fetch_markets(series_ticker="FED")[0]
-    history = client.fetch_probability_history("FED-25", start_timestamp=1, end_timestamp=2)
+    history = client.fetch_probability_history(
+        "FED-25", start_timestamp=1_699_999_999, end_timestamp=1_700_000_001
+    )
     assert market["market_id"] == "FED-25"
     assert market["metadata"]["probability"] == pytest.approx(0.63)
     assert history[0]["probability"] == pytest.approx(0.68)

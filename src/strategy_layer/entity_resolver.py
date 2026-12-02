@@ -10,6 +10,12 @@ from dataclasses import dataclass
 import requests
 from yfinance.exceptions import YFException
 
+from strategy_layer.sp500_universe import (
+    SP500_ALIASES,
+    is_sp500_ticker,
+    normalize_sp500_ticker,
+)
+
 logger = logging.getLogger(__name__)
 
 _RELATION_WEIGHTS = {
@@ -20,6 +26,21 @@ _RELATION_WEIGHTS = {
 }
 
 _KNOWN_ENTITIES: dict[str, dict[str, list[str]]] = {
+    "SPY": {
+        "direct": [
+            "Fed", "Federal Reserve", "interest rate", "FOMC", "jobs",
+            "employment", "unemployment", "payroll",
+        ],
+    },
+    "TLT": {
+        "direct": ["CPI", "inflation", "consumer price"],
+    },
+    "QQQ": {
+        "direct": ["Nasdaq", "technology", "tech stocks"],
+    },
+    "EURUSD=X": {
+        "direct": ["euro", "EUR/USD", "ECB"],
+    },
     "AMZN": {
         "direct": ["Amazon", "Amazon.com", "AWS", "Amazon Web Services", "Prime", "Andy Jassy"],
         "competitor": ["Walmart", "WMT", "Microsoft Azure", "Google Cloud", "Temu", "Shein"],
@@ -68,12 +89,15 @@ class TickerEntityResolver:
     def __init__(
         self,
         metadata_fetcher: Callable[[str], dict] | None = None,
+        *,
+        known_only: bool = False,
     ) -> None:
         self.metadata_fetcher = metadata_fetcher or self._fetch_yfinance_metadata
+        self.known_only = known_only
         self._resolved: dict[str, list[SearchEntity]] = {}
 
     def resolve(self, ticker: str) -> list[SearchEntity]:
-        symbol = ticker.strip().upper()
+        symbol = normalize_sp500_ticker(ticker)
         if not symbol:
             raise ValueError("Ticker darf nicht leer sein.")
         if symbol in self._resolved:
@@ -81,12 +105,17 @@ class TickerEntityResolver:
         entities = [
             SearchEntity(symbol, "direct", _RELATION_WEIGHTS["direct"], 1.0)
         ]
-        metadata = self._metadata(symbol)
+        metadata = {} if self.known_only else self._metadata(symbol)
         name = self._clean_company_name(
             metadata.get("shortName") or metadata.get("longName") or ""
         )
         if name and name.casefold() != symbol.casefold():
             entities.append(SearchEntity(name, "direct", 1.0, 1.0))
+        if is_sp500_ticker(symbol):
+            entities.extend(
+                SearchEntity(alias, "direct", _RELATION_WEIGHTS["direct"], 1.0)
+                for alias in SP500_ALIASES[symbol]
+            )
         for relation, terms in _KNOWN_ENTITIES.get(symbol, {}).items():
             for term in terms:
                 entities.append(SearchEntity(
@@ -115,6 +144,13 @@ class TickerEntityResolver:
             return None
         priority = {"direct": 0, "subsidiary": 1, "competitor": 2, "supply_chain": 3}
         return min(matches, key=lambda entity: (priority[entity.relation], -len(entity.term)))
+
+    def map_market_question(self, question: str) -> str | None:
+        """Map known macro/company questions to a ticker through the resolver."""
+        for ticker in ("SPY", "TLT", "QQQ", "EURUSD=X", "NVDA", "AAPL", "TSLA"):
+            if self.match_market(ticker, question) is not None:
+                return ticker
+        return None
 
     @staticmethod
     def _term_matches(term: str, text: str) -> bool:

@@ -7,10 +7,15 @@ aktueller, vollständig getesteter Data Layer (Version 1.0)
 für deine kommenden Backtesting-Strategien bereitstellt.
 """
 
+from pit_layer.clients.polymarket_client import PolymarketClient
 from pit_layer.clients.price_client import PriceClient
 from pit_layer.router import PitRouter
 from quant_engine.black_scholes import black_scholes_greeks
+from quant_engine.calibration import ProbabilityCalibrator
 from quant_engine.kelly_sizer import FractionalKellySizer
+from quant_engine.market_diagnostics import MarketDiagnostics
+from strategy_layer.prediction_market_service import PredictionMarketDataService
+from strategy_layer.sp500_universe import SP500_LIQUID_CORE, SP500_LIQUID_TOP15
 
 
 def run_all_commands():
@@ -83,7 +88,10 @@ def run_all_commands():
     print("-> SQLiteStore().get_probability_pit(market_id, as_of_timestamp, source)")
     print("-> TickerMarketDiscoveryEngine(store).get_ticker_signal('AMZN')")
     print("-> TickerMarketDiscoveryEngine(store).refresh_ticker_history(ticker, start, end)")
-    print("   Live discovery matches both providers; historical backtests refresh and cache")
+    print("   get_ticker_signal liest cache-only; sync_live_markets aktualisiert explizit")
+    print(f"-> S&P 500 Liquid Core ({len(SP500_LIQUID_CORE)}): {', '.join(SP500_LIQUID_CORE)}")
+    print(f"-> Preloader-Sample (Top 15): {', '.join(SP500_LIQUID_TOP15)}")
+    print("   Historical backtests refresh a bounded set of histories and cache")
     print("   only ticker-related markets and query each timestamp strictly point-in-time.")
 
     # ----------------------------------------------------
@@ -94,6 +102,29 @@ def run_all_commands():
     print(f"-> Black-Scholes Call-Fair-Value bei Beispielparametern: {greeks.price:.4f}")
     risk = FractionalKellySizer(fraction=0.25, max_fraction=0.05)
     print(f"-> Kelly-Einsatz bei p=0.60, b=1.5: {risk.size_fraction(0.60, 1.5):.2%}")
+    calibrator = ProbabilityCalibrator()
+    calibrated = calibrator.calibrate(0.90)
+    print(f"-> ProbabilityCalibrator: raw=0.90, p_cal={calibrated:.3f}")
+    print("-> MarketDiagnostics.brier_score(probs, outcomes)")
+    print("-> MarketDiagnostics.calibration_buckets(probs, outcomes)")
+    print("-> MarketDiagnostics.time_to_expiry_drift(history_df, hours_before_close=24)")
+    clean_markets = PolymarketClient.filter_valid_markets(
+        [{"volume": 25_000, "is_disputed": False}]
+    )
+    print(f"-> Market-Hygiene: {len(clean_markets)} valide Märkte")
+    whale_signal = PredictionMarketDataService.calculate_whale_weighted_prob([
+        {"price": 0.72, "usd_size": 5_000},
+        {"price": 0.40, "usd_size": 150},
+    ])
+    print(
+        "-> Whale weight: "
+        f"raw={whale_signal['raw_prob']:.3f}, "
+        f"smart_money={whale_signal['smart_money_prob']:.3f}"
+    )
+    print(
+        "-> Brier example: "
+        f"{MarketDiagnostics.brier_score([calibrated], [1]):.3f}"
+    )
     print("-> streamlit run app.py öffnet Daily- und Event-Research-Dashboard")
 
     print("\n==================================================")

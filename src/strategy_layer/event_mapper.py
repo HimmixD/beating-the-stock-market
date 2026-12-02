@@ -1,4 +1,4 @@
-"""Heuristic mapping of public prediction-market questions to liquid underlyings."""
+"""Deprecated compatibility wrapper for historical event-to-ticker mapping."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ class EventMapping:
 
 
 class EventMapper:
+    """Deprecated; use ``TickerEntityResolver.map_market_question``."""
+
     _RULES = (
         (("fed", "federal reserve", "interest rate", "fomc"), ("SPY", "macro")),
         (("cpi", "inflation", "consumer price"), ("TLT", "inflation")),

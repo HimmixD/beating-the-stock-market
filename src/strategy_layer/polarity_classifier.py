@@ -38,11 +38,13 @@ class MarketPolarityClassifier:
         ollama_model: str = "llama3.2:1b",
         timeout: float = 2.0,
         session: Any | None = None,
+        enable_ollama_fallback: bool = True,
     ) -> None:
         self.ollama_url = ollama_url
         self.ollama_model = ollama_model
         self.timeout = min(max(timeout, 0.1), 2.0)
         self.session = session or requests
+        self.enable_ollama_fallback = enable_ollama_fallback
 
     def classify(self, question: str, relation: str = "direct") -> dict:
         if not question.strip():
@@ -53,7 +55,10 @@ class MarketPolarityClassifier:
             bearish = self._first_match(_BEARISH_PATTERNS, question)
             bullish = self._first_match(_BULLISH_PATTERNS, question)
             if bearish is None and bullish is None:
-                polarity, confidence = self._ollama_fallback(question)
+                polarity, confidence = (
+                    self._ollama_fallback(question)
+                    if self.enable_ollama_fallback else (0.0, 0.0)
+                )
             elif bearish is not None and (
                 bullish is None or bearish.start() <= bullish.start()
             ):

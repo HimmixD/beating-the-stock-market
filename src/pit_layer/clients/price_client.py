@@ -1,10 +1,14 @@
-import yfinance as yf
-import pandas as pd
 from typing import Optional
 
+import pandas as pd
+import yfinance as yf
+
+
 class PriceClient:
-    def __init__(self):
-        pass
+    def __init__(self, timeout: float = 8.0):
+        if timeout <= 0:
+            raise ValueError("timeout muss positiv sein.")
+        self.timeout = min(timeout, 8.0)
 
     def fetch_historical_prices(self, ticker: str, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Optional[pd.DataFrame]:
         """
@@ -12,7 +16,14 @@ class PriceClient:
         """
         try:
             # progress=False unterdrückt die Ladebalken im Terminal
-            df = yf.download(ticker, start=start_date, end=end_date, progress=False, auto_adjust=True)
+            df = yf.download(
+                ticker,
+                start=start_date,
+                end=end_date,
+                progress=False,
+                auto_adjust=True,
+                timeout=self.timeout,
+            )
             
             if df is None or df.empty:
                 return None

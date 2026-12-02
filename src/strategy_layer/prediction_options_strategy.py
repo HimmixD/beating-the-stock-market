@@ -55,10 +55,18 @@ class PredictionOptionsStrategy:
         strike: float | None = None,
         time_to_expiry: float | None = None,
         rate: float = 0.0,
+        p_calibrated: float | None = None,
+        smart_money_prob: float | None = None,
     ) -> EventSignal:
         for value in (prediction_probability, market_implied_probability):
             if not 0 <= value <= 1:
                 raise ValueError("Wahrscheinlichkeiten müssen in [0, 1] liegen.")
+        if p_calibrated is not None:
+            prediction_probability = p_calibrated
+        elif smart_money_prob is not None:
+            prediction_probability = smart_money_prob
+        if not 0 <= prediction_probability <= 1:
+            raise ValueError("Wahrscheinlichkeiten müssen in [0, 1] liegen.")
         if implied_volatility < 0:
             raise ValueError("Implizite Volatilität darf nicht negativ sein.")
         divergence = prediction_probability - market_implied_probability

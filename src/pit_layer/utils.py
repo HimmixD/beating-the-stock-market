@@ -1,20 +1,23 @@
-﻿from typing import Optional
-
 SEC_CONCEPT_MAP = {
     "revenue": [
         "Revenues",
         "SalesRevenueNet",
         "SalesRevenueGoodsNet",
         "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
         "RevenuesNetOfInterestExpense",
         # Additional common variations
         "Revenue",
         "TotalRevenue",
+        "SalesRevenueServicesNet",
+        "SalesRevenueGoodsAndServicesNet",
         "RevenueBeforeTax",
     ],
     "net_income": [
         "NetIncomeLoss",
         "NetIncomeLossAvailableToCommonStockholdersBasic",
+        "NetIncomeLossAttributableToParent",
+        "NetIncomeLossAttributableToParentBasic",
         "ProfitLoss",
         # Additional common variations
         "NetIncome",
@@ -23,6 +26,7 @@ SEC_CONCEPT_MAP = {
     "operating_income": [
         "OperatingIncomeLoss",
         "OperatingIncome",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
     ],
     "gross_profit": [
         "GrossProfit",
@@ -35,7 +39,20 @@ SEC_CONCEPT_MAP = {
     "total_assets": [
         "Assets",
         "TotalAssets",
-        # <-- HinzugefÃ¼gt, damit die CSV-Feldnamen matchen
+    ],
+    "eps_basic": [
+        "EarningsPerShareBasic",
+        "EarningsPerShareBasicAndDiluted",
+    ],
+    "eps_diluted": [
+        "EarningsPerShareDiluted",
+        "EarningsPerShareBasicAndDiluted",
+    ],
+    "shares_outstanding": [
+        "EntityCommonStockSharesOutstanding",
+        "CommonStockSharesOutstanding",
+        "WeightedAverageNumberOfSharesOutstandingBasic",
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
     ],
     "liabilities": [
         "Liabilities",
@@ -61,6 +78,11 @@ SEC_CONCEPT_MAP = {
         "PaymentsToAcquireProductiveAssets",
         "CapitalExpenditure",
         "CapEx",
+    ],
+    "free_cash_flow": [
+        "FreeCashFlow",
+        "OperatingCashFlowLessCapitalExpenditure",
+        "NetCashProvidedByUsedInOperatingActivitiesLessCapitalExpenditures",
     ],
     "research_development": [
         "PaymentsForResearchAndDevelopment",
@@ -88,7 +110,7 @@ SEC_CONCEPT_MAP = {
     ],
 }
 
-def _fuzzy_concept_match(concept: str, possible_concepts: list) -> Optional[str]:
+def _fuzzy_concept_match(concept: str, possible_concepts: list) -> str | None:
     """
     Fuzzy match a concept name against possible concept names.
     Uses simple substring matching as a fallback when exact match fails.
@@ -115,10 +137,13 @@ def _fuzzy_concept_match(concept: str, possible_concepts: list) -> Optional[str]
 
 def get_possible_concepts(concept: str) -> list:
     """Get possible concept names from SEC_CONCEPT_MAP, with fuzzy fallback."""
-    possible = SEC_CONCEPT_MAP.get(concept.lower())
+    normalized = concept.strip().lower().replace(" ", "_").replace("-", "_")
+    possible = SEC_CONCEPT_MAP.get(normalized)
     if possible:
         return possible
 
-    # If not in map, return list with the original concept name
-    # This allows the providers to try fetching with the exact name
+    matched_key = _fuzzy_concept_match(normalized, list(SEC_CONCEPT_MAP))
+    if matched_key:
+        return SEC_CONCEPT_MAP[matched_key]
+
     return [concept]

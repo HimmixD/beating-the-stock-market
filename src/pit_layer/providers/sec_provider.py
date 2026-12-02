@@ -1,10 +1,21 @@
-from typing import Optional
-from pit_layer.providers.base import BaseProvider
+import logging
+
 from pit_layer.clients.sec_client import SecClient
-from pit_layer.utils import SEC_CONCEPT_MAP
+from pit_layer.providers.base import BaseProvider
+from pit_layer.utils import get_possible_concepts
+
+logger = logging.getLogger(__name__)
+
+_FISCAL_PERIOD_ALIASES = {
+    "FY": ("FY", "ANNUAL", "YEAR", "FISCAL YEAR"),
+    "Q1": ("Q1", "1Q", "QTR1", "QTR 1"),
+    "Q2": ("Q2", "2Q", "QTR2", "QTR 2"),
+    "Q3": ("Q3", "3Q", "QTR3", "QTR 3"),
+    "Q4": ("Q4", "4Q", "QTR4", "QTR 4"),
+}
 
 class SecProvider(BaseProvider):
-    def __init__(self, cache, client: SecClient = None):
+    def __init__(self, cache, client: SecClient | None = None):
         super().__init__(cache)
         self.client = client
 
@@ -31,84 +42,153 @@ class SecProvider(BaseProvider):
             raise ValueError(f"Ticker {ticker} bei SEC nicht gefunden.")
         return cik
 
-    def fetch_and_cache(self, ticker: str):
-        ticker = ticker.upper()
+    def fetch_and_cache(self, ticker: str) -> int:
+        ticker = ticker.upper().strip()
         cik = self._ensure_cik(ticker)
         facts_data = self._client().fetch_company_facts(cik)
-        
         facts = facts_data.get("facts", {}).get("us-gaap", {})
         records = []
-        
         for concept, details in facts.items():
-            for unit_key, items in details.get("units", {}).items():
+            for items in details.get("units", {}).values():
                 for item in items:
                     form = item.get("form")
-                    if form in ["10-K", "10-Q", "10-K/A", "10-Q/A"]:
-                        # 1. Fallback für Fiscal Year (fy): Wenn SEC kein fy liefert, nehmen wir das Jahr aus dem 'end'-Datum
-                        fy = item.get("fy")
-                        if not fy and "end" in item:
-                            try:
-                                fy = int(item["end"][:4])
-                            except (ValueError, TypeError):
-                                continue
-                        
-                        if not fy:
-                            continue # Ohne Jahr können wir nichts anfangen
+                    if form not in {"10-K", "10-Q", "10-K/A", "10-Q/A"}:
+                        continue
+                    end_date = item.get("end")
+                    try:
+                        fiscal_year = int(item.get("fy") or str(end_date)[:4])
+                    except (TypeError, ValueError):
+                        continue
+                    fiscal_period = self._normalize_period(
+                        item.get("fp"), form, end_date
+                    )
+                    filed = item.get("filed")
+                    if not fiscal_period or not filed:
+                        continue
+                    raw_accepted = item.get("accepted") or f"{filed}T23:59:59"
+                    try:
+                        accepted = self.cache._normalize_timestamp(raw_accepted)
+                    except (TypeError, ValueError):
+                        logger.warning("Skipping SEC fact with invalid accepted date")
+                        continue
+                    records.append((
+                        ticker, concept, item.get("val"), fiscal_year, fiscal_period,
+                        item.get("start"), end_date, filed, accepted, form,
+                        item.get("accn"), "sec",
+                    ))
+        if records:
+            self.cache.save_facts(records)
+        return len(records)
 
-                        # 2. Fallback für Fiscal Period (fp): Bei 10-K ist es immer FY
-                        fp = item.get("fp")
-                        if not fp:
-                            if form in ["10-K", "10-K/A"]:
-                                fp = "FY"
-                            elif form in ["10-Q", "10-Q/A"]:
-                                fp = "Q" # Grobschätzung, falls fp fehlt
-
-                        filed = item.get("filed")
-                        if not filed:
-                            continue
-                        raw_accepted = item.get("accepted", filed + "T23:59:59")
-                        accepted_ts = raw_accepted.replace("Z", "").split("+")[0]
-                        
-                        records.append((
-                            ticker,
-                            concept,
-                            item.get("val"),
-                            int(fy),
-                            fp,
-                            item.get("start"),
-                            item.get("end"),
-                            filed,
-                            accepted_ts,
-                            form,
-                            item.get("accn"),
-                            "sec"
-                        ))
-                        
-        self.cache.save_facts(records)
-
-    def get_value(self, ticker: str, concept: str, year: int, period: str = "FY", as_of_date: Optional[str] = None) -> Optional[dict]:
-        ticker = ticker.upper()
-        possible_concepts = SEC_CONCEPT_MAP.get(concept.lower(), [concept])
-        
-        # 1. Cache Check
-        for sec_concept in possible_concepts:
-            result = self.cache.get_pit_value(ticker, sec_concept, year, period, as_of_date)
-            if result is not None:
-                return self._enrich_result(result, as_of_date)
-                
-        # 2. Falls nicht im Cache, Daten laden
-        print(f"Lade initial SEC Daten für {ticker}...")
-        self.fetch_and_cache(ticker)
-        
-        # 3. Erneuter Check
-        for sec_concept in possible_concepts:
-            result = self.cache.get_pit_value(ticker, sec_concept, year, period, as_of_date)
-            if result is not None:
-                return self._enrich_result(result, as_of_date)
-                
+    @staticmethod
+    def _normalize_period(
+        period: str | None, form: str, end_date: str | None
+    ) -> str | None:
+        normalized = (period or "").strip().upper()
+        for canonical, aliases in _FISCAL_PERIOD_ALIASES.items():
+            if normalized in aliases:
+                return canonical
+        if form in {"10-K", "10-K/A"}:
+            return "FY"
+        if form in {"10-Q", "10-Q/A"} and end_date:
+            try:
+                month = int(end_date[5:7])
+            except (TypeError, ValueError):
+                return None
+            return f"Q{((month - 1) // 3) + 1}"
         return None
 
-    def _enrich_result(self, result: dict, as_of_date: Optional[str]) -> dict:
+    @staticmethod
+    def _query_periods(period: str) -> tuple[str, ...]:
+        normalized = period.strip().upper()
+        for canonical, aliases in _FISCAL_PERIOD_ALIASES.items():
+            if normalized == canonical or normalized in aliases:
+                return aliases
+        return (normalized,)
+
+    def _query_as_of_date(self, as_of_date: str | None) -> str | None:
+        if not as_of_date:
+            return None
+        timestamp = (
+            f"{as_of_date}T23:59:59.999999Z"
+            if len(as_of_date) == 10 else as_of_date
+        )
+        return self.cache._normalize_timestamp(timestamp)
+
+    def _find_value(
+        self,
+        ticker: str,
+        concepts: list[str],
+        year: int,
+        periods: tuple[str, ...],
+        as_of_date: str | None,
+    ) -> dict | None:
+        for sec_concept in concepts:
+            for fiscal_period in periods:
+                result = self.cache.get_pit_value(
+                    ticker, sec_concept, year, fiscal_period, as_of_date
+                )
+                if result is not None and result.get("val") is not None:
+                    return result
+        return None
+
+    def get_value(
+        self,
+        ticker: str,
+        concept: str,
+        year: int,
+        period: str = "FY",
+        as_of_date: str | None = None,
+    ) -> dict | None:
+        ticker = ticker.upper().strip()
+        normalized_concept = concept.strip().lower().replace(" ", "_").replace("-", "_")
+        query_as_of = self._query_as_of_date(as_of_date)
+        concepts = get_possible_concepts(normalized_concept)
+        periods = self._query_periods(period)
+        result = self._find_value(ticker, concepts, year, periods, query_as_of)
+        if result is None:
+            logger.info("Loading SEC facts for %s", ticker)
+            self.fetch_and_cache(ticker)
+            result = self._find_value(ticker, concepts, year, periods, query_as_of)
+        if result is not None:
+            return self._enrich_result(result, as_of_date)
+
+        if normalized_concept == "free_cash_flow":
+            operating_cash_flow = self._find_value(
+                ticker,
+                get_possible_concepts("operating_cash_flow"),
+                year,
+                periods,
+                query_as_of,
+            )
+            capex = self._find_value(
+                ticker, get_possible_concepts("capex"), year, periods, query_as_of
+            )
+            if (
+                operating_cash_flow is not None
+                and capex is not None
+                and operating_cash_flow.get("val") is not None
+                and capex.get("val") is not None
+            ):
+                derived = dict(operating_cash_flow)
+                derived["val"] = float(operating_cash_flow["val"]) - abs(float(capex["val"]))
+                derived["filed"] = max(
+                    operating_cash_flow.get("filed") or "",
+                    capex.get("filed") or "",
+                )
+                derived["accepted"] = max(
+                    operating_cash_flow.get("accepted") or "",
+                    capex.get("accepted") or "",
+                )
+                derived["derived"] = True
+                return self._enrich_result(derived, as_of_date)
+        return None
+
+    def get_available_concepts(self, ticker: str) -> list[str]:
+        """Return SEC concepts already cached for a ticker without network access."""
+        return self.cache.get_available_concepts(ticker)
+
+    def _enrich_result(self, result: dict, as_of_date: str | None) -> dict:
         """Fügt den Vertrauens-Tag (PIT Confidence) hinzu."""
         result["pit_status"] = "safe_pit" if as_of_date else "latest_snapshot_warning_lookahead"
         return result
