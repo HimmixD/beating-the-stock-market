@@ -143,17 +143,34 @@ def _render_daily_backtest() -> None:
         st.subheader("SEC INSIDER / BENEFICIAL OWNERSHIP")
         try:
             router = PitRouter()
-            insider_rows = router.get_insider_trades(
-                ticker, as_of_date=end.isoformat(), start_date=start.isoformat(),
+            ownership_rows = router.get_ownership_filings(
+                ticker,
+                as_of_date=end.isoformat(),
+                start_date=start.isoformat(),
                 end_date=end.isoformat(),
             )
+            insider_rows = [
+                row for row in ownership_rows if row.get("transaction_code")
+            ]
             signal = router.insider_provider.score_trade_signal(insider_rows)
             st.metric("INSIDER SIGNAL", signal["signal"].upper())
             st.write(signal["reason"])
             if insider_rows:
-                st.dataframe(pd.DataFrame(insider_rows), use_container_width=True)
+                st.text(router.insider_provider.format_ownership_briefing(insider_rows))
             else:
                 st.info("Keine Form-3/4/5-Käufe im gewählten Zeitraum.")
+            beneficial_rows = [
+                row for row in ownership_rows
+                if str(row.get("form", "")).startswith("SC 13")
+                or (
+                    str(row.get("form", "")).startswith("3")
+                    and row.get("shares_after") is not None
+                )
+            ]
+            if beneficial_rows:
+                st.text(
+                    router.insider_provider.format_ownership_briefing(beneficial_rows)
+                )
         except (ConnectionError, ValueError) as exc:
             st.error(f"SEC-Daten konnten nicht geladen werden: {exc}")
 

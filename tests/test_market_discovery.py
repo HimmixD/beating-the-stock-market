@@ -111,6 +111,72 @@ def test_discovery_aggregates_directional_scores_and_relations(tmp_path):
     assert rows["ups"]["contribution"] > 0
 
 
+def test_discovery_weights_direct_signals_and_filters_by_volume(tmp_path):
+    store = SQLiteStore(str(tmp_path / "weights.db"))
+    _seed_linked_market(
+        store,
+        _market("direct", "Apple earnings beat?", "2025-01-10", volume=10_000),
+        "direct",
+        1.0,
+        1.0,
+    )
+    _seed_linked_market(
+        store,
+        _market("supply", "Taiwan supply disruption?", "2025-01-10", volume=500),
+        "supply_chain",
+        -1.0,
+        0.5,
+    )
+    engine = TickerMarketDiscoveryEngine(store)
+
+    weighted = engine.get_ticker_signal(
+        "AMZN",
+        as_of_date="2025-02-01",
+        direct_weight=2.0,
+        indirect_weight=0.0,
+        confidence_factor=0.8,
+    )
+    baseline = engine.get_ticker_signal("AMZN", as_of_date="2025-02-01")
+    filtered = engine.get_ticker_signal(
+        "AMZN", as_of_date="2025-02-01", min_volume=1_000
+    )
+
+    assert weighted["aggregate_score"] > baseline["aggregate_score"]
+    assert len(weighted["matched_markets"]) == 2
+    assert weighted["matched_markets"][0]["weight"] == pytest.approx(
+        baseline["matched_markets"][0]["weight"] * 2 * 0.8
+    )
+    assert [row["market_id"] for row in filtered["matched_markets"]] == ["direct"]
+
+
+def test_discovery_matches_ticker_from_market_slug_and_warns_when_unmatched(
+    tmp_path, caplog
+):
+    class FakeMarketClient:
+        def __init__(self, markets):
+            self.markets = markets
+
+        def fetch_all_markets(self, include_closed=False):
+            return self.markets
+
+    store = SQLiteStore(str(tmp_path / "slug.db"))
+    market = _market("apple-event", "Will the product launch succeed?", "2025-01-01")
+    market["slug"] = "aapl-iphone-earnings"
+    engine = TickerMarketDiscoveryEngine(
+        store,
+        polymarket_client=FakeMarketClient([market]),
+        kalshi_client=FakeMarketClient([]),
+        entity_resolver=TickerEntityResolver(known_only=True),
+    )
+
+    result = engine.sync_live_markets(("AAPL", "MSFT"))
+
+    assert result["matches_by_ticker"]["AAPL"] == 1
+    assert result["matches_by_ticker"]["MSFT"] == 0
+    assert "tested keywords: MSFT" in caplog.text
+    assert store.get_ticker_market_links("AAPL")[0]["relation"] == "direct"
+
+
 def test_pit_discovery_excludes_markets_created_after_as_of(tmp_path):
     store = SQLiteStore(str(tmp_path / "pit.db"))
     _seed_linked_market(

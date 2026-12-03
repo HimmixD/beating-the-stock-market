@@ -60,7 +60,10 @@ _KNOWN_ENTITIES: dict[str, dict[str, list[str]]] = {
         "supply_chain": ["NVIDIA", "NVDA", "AI chips", "digital advertising"],
     },
     "AAPL": {
-        "direct": ["Apple", "iPhone", "Tim Cook", "App Store"],
+        "direct": [
+            "Apple", "AAPL", "iPhone", "Tim Cook", "iOS", "App Store",
+            "Apple TV", "Apple Watch", "Mac", "Vision Pro",
+        ],
         "competitor": ["Samsung", "Android", "Huawei"],
         "supply_chain": ["Foxconn", "TSMC", "Taiwan"],
     },

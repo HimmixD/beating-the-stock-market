@@ -346,6 +346,27 @@ def test_sec_provider_does_not_leak_facts_before_acceptance_date(tmp_path):
     )["val"] == 99
 
 
+def test_sec_provider_falls_back_to_filing_metadata_when_companyfacts_is_missing(
+    tmp_path, caplog
+):
+    class MissingFactsClient:
+        def fetch_company_facts(self, cik):
+            raise ConnectionError("404 Not Found")
+
+        def fetch_submissions(self, cik):
+            return {"filings": {"recent": {
+                "form": ["N-1A", "8-K"],
+                "filingDate": ["2025-02-01", "2025-01-01"],
+            }}}
+
+    store = SQLiteStore(str(tmp_path / "spy-fallback.db"))
+    store.save_mapping("SPY", "0000884394", "sec")
+    provider = SecProvider(store, MissingFactsClient())
+
+    assert provider.fetch_and_cache("SPY") == 0
+    assert "latest relevant filing: N-1A filed 2025-02-01" in caplog.text
+
+
 def test_sec_concept_aliases_resolve_common_variants():
     assert get_possible_concepts("total assets")[0] == "Assets"
     assert get_possible_concepts("eps")[0] == "EarningsPerShareBasic"

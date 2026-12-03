@@ -53,3 +53,16 @@ class PitRouter:
     def get_insider_signal(self, ticker: str, as_of_date: Optional[str] = None) -> dict:
         trades = self.get_insider_trades(ticker, as_of_date)
         return self.insider_provider.score_trade_signal(trades)
+
+    def get_ownership_filings(
+        self,
+        ticker: str,
+        as_of_date: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> list[dict]:
+        if not self._is_us_ticker(ticker):
+            raise ValueError("SEC-Ownership-Daten sind nur für US-Ticker verfügbar.")
+        return self.insider_provider.get_ownership_filings(
+            ticker, as_of_date, start_date, end_date
+        )

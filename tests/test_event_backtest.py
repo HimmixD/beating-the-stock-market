@@ -50,6 +50,31 @@ def test_event_engine_rejects_bad_prices_and_missing_history(tmp_path):
         engine.run("m", "SPY", pd.DataFrame({"Close": [10, 0]}, index=dates), store)
 
 
+def test_ticker_backtest_passes_signal_tuning_options_into_pit_discovery():
+    class TunableDiscovery:
+        def __init__(self):
+            self.options_seen = []
+
+        def get_ticker_signal(self, ticker, as_of_date=None, **options):
+            self.options_seen.append(options)
+            score = 0.8 if options["direct_weight"] == 2.0 else 0.1
+            return {"aggregate_score": score, "matched_markets": [{"id": "m"}]}
+
+    dates = pd.date_range("2024-01-01", periods=3, freq="D")
+    prices = pd.DataFrame({"Close": [100.0, 110.0, 121.0]}, index=dates)
+    discovery = TunableDiscovery()
+
+    result = EventDrivenBacktestEngine().run_ticker(
+        "AAPL",
+        prices,
+        discovery,
+        signal_options={"direct_weight": 2.0},
+    )
+
+    assert all(option["direct_weight"] == 2.0 for option in discovery.options_seen)
+    assert result.aligned_data["target_position"].iloc[0] > 0
+
+
 def test_event_engine_models_iv_crush_for_warrants_not_knockouts(tmp_path):
     store = SQLiteStore(str(tmp_path / "event.db"))
     dates = pd.date_range("2024-01-01", periods=4, freq="D")

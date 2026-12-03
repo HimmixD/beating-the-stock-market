@@ -45,8 +45,17 @@ class SecProvider(BaseProvider):
     def fetch_and_cache(self, ticker: str) -> int:
         ticker = ticker.upper().strip()
         cik = self._ensure_cik(ticker)
-        facts_data = self._client().fetch_company_facts(cik)
+        try:
+            facts_data = self._client().fetch_company_facts(cik)
+        except ConnectionError as error:
+            self._log_facts_fallback(ticker, cik, str(error))
+            return 0
         facts = facts_data.get("facts", {}).get("us-gaap", {})
+        if not facts:
+            self._log_facts_fallback(
+                ticker, cik, "SEC companyfacts enthält keine US-GAAP-Fakten"
+            )
+            return 0
         records = []
         for concept, details in facts.items():
             for items in details.get("units", {}).values():
@@ -79,6 +88,34 @@ class SecProvider(BaseProvider):
         if records:
             self.cache.save_facts(records)
         return len(records)
+
+    def _log_facts_fallback(self, ticker: str, cik: str, reason: str) -> None:
+        try:
+            recent = self._client().fetch_submissions(cik).get(
+                "filings", {}
+            ).get("recent", {})
+        except ConnectionError as error:
+            logger.warning(
+                "SEC companyfacts unavailable for %s (CIK %s): %s; "
+                "submissions fallback also failed: %s",
+                ticker, cik, reason, error,
+            )
+            return
+        forms = recent.get("form", [])
+        filed = recent.get("filingDate", [])
+        latest = next(
+            (
+                f"{forms[index]} filed {filed[index]}"
+                for index in range(min(len(forms), len(filed)))
+                if forms[index] in {"10-K", "10-Q", "S-1", "N-1A", "485BPOS"}
+            ),
+            "no recent prospectus or periodic filing found",
+        )
+        logger.warning(
+            "SEC companyfacts unavailable for %s (CIK %s): %s. "
+            "Using submissions metadata only; latest relevant filing: %s.",
+            ticker, cik, reason, latest,
+        )
 
     @staticmethod
     def _normalize_period(

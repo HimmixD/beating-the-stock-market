@@ -155,7 +155,6 @@ def _render_live_discovery(store: SQLiteStore, ticker: str) -> dict:
             ],
             width="stretch",
             hide_index=True,
-            alt=f"Offene Prediction Markets für {ticker} aus dem lokalen Cache",
         )
     else:
         keywords = ", ".join(SP500_ALIASES[ticker])

@@ -39,6 +39,71 @@ def test_form4_parser_falls_back_for_malformed_markup():
     assert rows[0]["value"] == 20_000
 
 
+def test_form3_parser_includes_reported_beneficial_holdings():
+    form3 = """<ownershipDocument>
+      <periodOfReport>2024-01-03</periodOfReport>
+      <reportingOwner><reportingOwnerId><rptOwnerName>Mark Example</rptOwnerName>
+        <rptOwnerCik>123</rptOwnerCik></reportingOwnerId></reportingOwner>
+      <nonDerivativeTable><nonDerivativeHolding>
+        <sharesOwnedFollowingTransaction><value>5000</value></sharesOwnedFollowingTransaction>
+      </nonDerivativeHolding></nonDerivativeTable>
+    </ownershipDocument>"""
+
+    rows = InsiderProvider._parse_form4(
+        form3, "AAPL", "3", "2024-01-05", "0001-24-000001"
+    )
+
+    assert rows[0]["transaction_date"] == "2024-01-03"
+    assert rows[0]["shares_after"] == 5000
+
+
+def test_ownership_briefing_formats_insider_and_13d_rows():
+    briefing = InsiderProvider.format_ownership_briefing([
+        {
+            "form": "4", "transaction_date": "2024-01-03",
+            "person_name": "Mark Example", "transaction_code": "P",
+            "shares": 1000, "value": 20_000, "shares_after": 5000,
+        },
+        {
+            "form": "SC 13D", "filed": "2024-01-05",
+            "person_name": "Example Capital", "shares": 1_000_000,
+            "ownership_percent": 5.2,
+        },
+    ])
+
+    assert "Mark Example | Form 4 | Kauf, 1,000 Stück, $20,000" in briefing
+    assert "Example Capital | Form SC 13D | 1,000,000 Stück, 5.2% Anteil" in briefing
+    assert "<table" not in briefing
+
+
+def test_beneficial_ownership_filings_are_loaded_from_sec_submissions(tmp_path):
+    class OwnershipClient:
+        def fetch_submissions(self, cik):
+            return {"filings": {"recent": {
+                "form": ["SC 13D"],
+                "accessionNumber": ["0001-24-000001"],
+                "filingDate": ["2024-01-05"],
+                "primaryDocument": ["ownership.html"],
+            }}}
+
+        def fetch_filing(self, cik, accession, document):
+            return (
+                "<p>Name of Reporting Person: Example Capital LP</p>"
+                "<p>Aggregate amount of shares beneficially owned: 1,000,000</p>"
+                "<p>Percent of class represented by amount in row: 5.2%</p>"
+            )
+
+    store = SQLiteStore(str(tmp_path / "ownership.db"))
+    store.save_mapping("AAPL", "0000320193", "sec")
+    filings = InsiderProvider(store, OwnershipClient()).get_ownership_filings("AAPL")
+
+    assert len(filings) == 1
+    assert filings[0]["form"] == "SC 13D"
+    assert filings[0]["person_name"] == "Example Capital LP"
+    assert filings[0]["shares"] == 1_000_000
+    assert filings[0]["ownership_percent"] == 5.2
+
+
 def test_trades_are_point_in_time_filtered_and_signal_is_explainable(tmp_path):
     store = SQLiteStore(str(tmp_path / "insiders.db"))
     store.save_insider_trades([(

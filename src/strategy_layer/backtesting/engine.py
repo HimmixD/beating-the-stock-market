@@ -59,7 +59,17 @@ class BacktestEngine:
         regime_filter: object | None = None,
     ) -> BacktestResult:
         self._validate_data(data)
-        signals = strategy.generate_signals(data.copy()).reindex(data.index).fillna(0.0)
+        required_columns = tuple(
+            getattr(strategy, "required_columns", tuple(data.columns))
+        )
+        missing_columns = set(required_columns) - set(data.columns)
+        if missing_columns:
+            raise ValueError(
+                "Strategie benötigt fehlende Spalten: "
+                + ", ".join(sorted(missing_columns))
+            )
+        strategy_data = data.loc[:, list(required_columns)].copy()
+        signals = strategy.generate_signals(strategy_data).reindex(data.index).fillna(0.0)
         if regime_filter is not None:
             enabled = regime_filter.is_enabled(data)
             signals = signals.where(enabled.reindex(data.index).fillna(False), 0.0)
@@ -153,6 +163,7 @@ class EventDrivenBacktestEngine:
         discovery_engine: TickerMarketDiscoveryEngine,
         *,
         threshold: float = 0.35,
+        signal_options: dict | None = None,
     ) -> EventBacktestResult:
         """Backtest aggregate ticker signals using only market data known at each bar."""
         if not math.isfinite(threshold) or not 0 <= threshold < 1:
@@ -169,7 +180,9 @@ class EventDrivenBacktestEngine:
         rows = []
         for timestamp in prices.index:
             as_of = pd.Timestamp(timestamp).isoformat()
-            signal = discovery_engine.get_ticker_signal(ticker, as_of_date=as_of)
+            signal = discovery_engine.get_ticker_signal(
+                ticker, as_of_date=as_of, **(signal_options or {})
+            )
             score = float(signal["aggregate_score"])
             if not -1 <= score <= 1:
                 raise ValueError("Aggregierter Ticker-Score liegt außerhalb [-1, 1].")

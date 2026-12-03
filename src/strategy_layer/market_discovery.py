@@ -45,8 +45,20 @@ class TickerMarketDiscoveryEngine:
         )
 
     def get_ticker_signal(
-        self, ticker: str, as_of_date: str | None = None
+        self,
+        ticker: str,
+        as_of_date: str | None = None,
+        *,
+        direct_weight: float = 1.0,
+        indirect_weight: float = 1.0,
+        min_volume: float = 0.0,
+        confidence_factor: float = 1.0,
     ) -> dict:
+        options = (direct_weight, indirect_weight, min_volume, confidence_factor)
+        if not all(math.isfinite(value) for value in options):
+            raise ValueError("Discovery-Parameter müssen endlich sein.")
+        if min(direct_weight, indirect_weight, min_volume, confidence_factor) < 0:
+            raise ValueError("Discovery-Parameter dürfen nicht negativ sein.")
         symbol = normalize_sp500_ticker(ticker)
         if not symbol:
             raise ValueError("Ticker darf nicht leer sein.")
@@ -60,6 +72,10 @@ class TickerMarketDiscoveryEngine:
             self.store.get_ticker_markets_pit(symbol, timestamp),
             timestamp,
             mode="pit" if as_of_date else "cache",
+            direct_weight=direct_weight,
+            indirect_weight=indirect_weight,
+            min_volume=min_volume,
+            confidence_factor=confidence_factor,
         )
 
     def sync_live_markets(
@@ -118,8 +134,11 @@ class TickerMarketDiscoveryEngine:
                 continue
             matched = False
             for symbol in symbols:
+                search_text = " ".join(
+                    (str(market["question"]), str(market.get("slug") or ""))
+                )
                 entity = self.entity_resolver.match_market(
-                    symbol, str(market["question"])
+                    symbol, search_text
                 )
                 if entity is None:
                     continue
@@ -174,6 +193,13 @@ class TickerMarketDiscoveryEngine:
             self.store.save_prediction_history(list(history_records.values()))
         for source, markets in fetched.items():
             self.store.record_market_sync(source, timestamp, len(markets))
+        for symbol, count in matched_counts.items():
+            if count == 0:
+                keywords = [entity.term for entity in self.entity_resolver.resolve(symbol)]
+                logger.warning(
+                    "No prediction markets found for %s; tested keywords: %s",
+                    symbol, ", ".join(keywords),
+                )
         return {
             "synced_at": timestamp,
             "markets_seen": sum(len(markets) for markets in fetched.values()),
@@ -235,7 +261,10 @@ class TickerMarketDiscoveryEngine:
             created = self.store._normalize_timestamp(str(created_at))
             if created > end:
                 continue
-            entity = self.entity_resolver.match_market(symbol, market["question"])
+            search_text = " ".join(
+                (str(market["question"]), str(market.get("slug") or ""))
+            )
+            entity = self.entity_resolver.match_market(symbol, search_text)
             if entity is None:
                 continue
             classification = self.polarity_classifier.classify(
@@ -360,17 +389,35 @@ class TickerMarketDiscoveryEngine:
         as_of_date: str,
         *,
         mode: str,
+        direct_weight: float = 1.0,
+        indirect_weight: float = 1.0,
+        min_volume: float = 0.0,
+        confidence_factor: float = 1.0,
     ) -> dict:
         matched = []
         weighted_score = 0.0
         total_weight = 0.0
         for market in markets:
+            volume = max(float(market.get("history_volume") or 0.0), 0.0)
+            if volume < min_volume:
+                continue
             probability = float(market["probability"])
             polarity = float(market["polarity"])
-            confidence = float(market["confidence"])
-            volume = max(float(market.get("history_volume") or 0.0), 100.0)
+            confidence = min(
+                1.0, float(market["confidence"]) * confidence_factor
+            )
             metadata = market.get("metadata") or {}
-            weight = float(market["base_weight"]) * confidence * math.log1p(volume)
+            relation_weight = (
+                direct_weight
+                if market["relation"] in {"direct", "subsidiary"}
+                else indirect_weight
+            )
+            weight = (
+                float(market["base_weight"])
+                * relation_weight
+                * confidence
+                * math.log1p(max(volume, 100.0))
+            )
             score = (2 * probability - 1) * polarity
             contribution = score * weight
             weighted_score += contribution

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from html import unescape
 from typing import Optional
 import pandas as pd
 
@@ -12,6 +13,7 @@ from pit_layer.clients.sec_client import SecClient
 
 _FORM4_FORMS = {"3", "4", "5", "3/A", "4/A", "5/A"}
 _OWNERSHIP_FORMS = {"SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "13F-HR", "13F-HR/A"}
+_BENEFICIAL_OWNERSHIP_FORMS = {"SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"}
 
 
 def _text(node: Optional[ET.Element], path: str) -> Optional[str]:
@@ -116,6 +118,20 @@ class InsiderProvider:
                 "accession": accession, "source": "sec_edgar",
                 "influence_score": InsiderProvider._default_influence(role),
             })
+        if form.startswith("3") and not records:
+            for holding in root.findall(".//nonDerivativeHolding"):
+                shares_after = _number(_text(
+                    holding, "sharesOwnedFollowingTransaction/value"
+                ))
+                records.append({
+                    "ticker": ticker, "person_name": name, "person_cik": person_cik,
+                    "role": role, "transaction_date": _text(root, "periodOfReport") or filed,
+                    "filed": filed, "available_date": filed, "shares": None,
+                    "price": None, "value": None, "shares_after": shares_after,
+                    "transaction_code": None, "form": form, "accession": accession,
+                    "source": "sec_edgar",
+                    "influence_score": InsiderProvider._default_influence(role),
+                })
         return records
 
     @staticmethod
@@ -217,6 +233,125 @@ class InsiderProvider:
         return self.get_insider_trades(
             ticker, as_of_date, start_date, end_date, refresh
         )
+
+    def get_ownership_filings(
+        self,
+        ticker: str,
+        as_of_date: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> list[dict]:
+        """Load recent insider trades and beneficial-ownership filing summaries."""
+        ticker = ticker.upper().strip()
+        trades = self.get_insider_trades(
+            ticker, as_of_date, start_date, end_date, refresh=True
+        )
+        cik = self._ensure_cik(ticker)
+        recent = self._client().fetch_submissions(cik).get(
+            "filings", {}
+        ).get("recent", {})
+        filings = []
+        for index, form in enumerate(recent.get("form", [])):
+            if form not in _BENEFICIAL_OWNERSHIP_FORMS:
+                continue
+            accession = recent.get("accessionNumber", [])[index]
+            filed = recent.get("filingDate", [])[index]
+            if as_of_date and filed > as_of_date[:10]:
+                continue
+            if start_date and filed < start_date[:10]:
+                continue
+            if end_date and filed > end_date[:10]:
+                continue
+            documents = recent.get("primaryDocument", [])
+            document = documents[index] if index < len(documents) else None
+            summary = {
+                "ticker": ticker,
+                "form": form,
+                "filed": filed,
+                "available_date": filed,
+                "accession": accession,
+                "person_name": "Name not provided",
+                "shares": None,
+                "ownership_percent": None,
+                "source": "sec_edgar",
+            }
+            if document:
+                text = self._client().fetch_filing(cik, accession, document)
+                summary.update(self._parse_beneficial_ownership(text))
+            filings.append(summary)
+        return trades + filings
+
+    @staticmethod
+    def _parse_beneficial_ownership(document: str) -> dict:
+        """Extract common cover-page fields without exposing the source table."""
+        text = unescape(re.sub(r"<[^>]+>", " ", document))
+        text = " ".join(text.split())
+        fields = {}
+        patterns = {
+            "person_name": (
+                r"Name of (?:Reporting Person|Issuer)\s*[:\s]+"
+                r"([A-Z0-9][A-Z0-9 &.,'-]{1,100}?)(?=\s+(?:"
+                r"IRS|Tax|Jurisdiction|Citizenship|Sole|Shared|Aggregate|"
+                r"Percent|Check|Item|$))"
+            ),
+            "shares": (
+                r"Aggregate amount of (?:shares|securities) beneficially owned"
+                r".{0,80}?([\d,]+)"
+            ),
+            "ownership_percent": (
+                r"Percent of class represented by amount in row"
+                r".{0,80}?([\d.]+)\s*%?"
+            ),
+        }
+        for key, pattern in patterns.items():
+            match = re.search(pattern, text, flags=re.IGNORECASE)
+            if match:
+                value = match.group(1).strip(" .,:;")
+                if key == "shares":
+                    value = _number(value)
+                elif key == "ownership_percent":
+                    value = _number(value)
+                fields[key] = value
+        return fields
+
+    @staticmethod
+    def format_ownership_briefing(filings: list[dict]) -> str:
+        """Format normalized SEC ownership rows as a compact terminal briefing."""
+        if not filings:
+            return "Keine aktuellen Insider- oder Beneficial-Ownership-Filings."
+        labels = {
+            "P": "Kauf", "S": "Verkauf", "A": "Zuteilung",
+            "D": "Übertragung", "F": "Steuereinbehalt", "M": "Optionsausübung",
+        }
+        lines = ["SEC BENEFICIAL OWNERSHIP / INSIDER BRIEFING"]
+        for filing in filings:
+            form = str(filing.get("form") or "")
+            date = filing.get("transaction_date") or filing.get("filed") or "Datum unbekannt"
+            name = filing.get("person_name") or "Name unbekannt"
+            code = filing.get("transaction_code")
+            if code:
+                details = [labels.get(code, f"Transaktion {code}")]
+                shares = filing.get("shares")
+                if shares is not None:
+                    details.append(f"{shares:,.0f} Stück")
+                value = filing.get("value")
+                if value is not None:
+                    details.append(f"${value:,.0f}")
+                shares_after = filing.get("shares_after")
+                if shares_after is not None:
+                    details.append(f"Bestand danach {float(shares_after):,.0f}")
+                lines.append(f"{date} | {name} | Form {form} | {', '.join(details)}")
+                continue
+            if form.startswith("3") and filing.get("shares_after") is not None:
+                details = f"Bestand {float(filing['shares_after']):,.0f} Stück"
+            else:
+                details = "Filing eingereicht"
+            if filing.get("shares") is not None:
+                details = f"{float(filing['shares']):,.0f} Stück"
+            if filing.get("ownership_percent") is not None:
+                details += f", {float(filing['ownership_percent']):g}% Anteil"
+            lines.append(f"{date} | {name} | Form {form} | {details}")
+        return "\n".join(lines)
 
     def set_person_profile(
         self, person_name: str, origin: Optional[str] = None,
